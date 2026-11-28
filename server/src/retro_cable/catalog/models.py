@@ -1,6 +1,7 @@
 """Typed catalog inputs. Each *File model is one YAML file in catalog/; the JSON Schemas in
 catalog/schema/ are generated from these models (`make catalog-schema`)."""
 
+import calendar
 from datetime import date
 from typing import Annotated, Literal
 
@@ -10,6 +11,8 @@ Slug = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
 CUSTOM_PREFIX = "custom-"  # ids of channels made in /admin (see catalog/overlay.py)
 ClockTime = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
 HolidayMode = Literal["on", "specials_only", "off"]
+HolidayIntensity = Literal["normal", "aggressive"]
+MonthDay = Annotated[str, Field(pattern=r"^(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$")]
 Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 
@@ -97,10 +100,47 @@ class Holiday(Model):
     name: str
     rule: Annotated[FixedRule | NthWeekdayRule, Field(discriminator="type")]
     window_days: int = Field(ge=1, le=60, description="Days up to and including the holiday")
+    window_start: MonthDay | None = Field(
+        default=None,
+        description="MM-DD the window opens, in the holiday's year; replaces window_days",
+    )
+    window_end: MonthDay | None = Field(
+        default=None, description="MM-DD the window closes, on or after the holiday"
+    )
     strength: Literal["low", "medium", "strong"]
+    intensity: HolidayIntensity = Field(
+        default="normal",
+        description=(
+            "aggressive: movie channels run the holiday's marathon every day of the window, "
+            "and series channels air their holiday episodes nearly all day"
+        ),
+    )
     default_mode: HolidayMode
     channels: dict[Slug, HolidayMode] = {}
     tagged: list[TaggedItem] = []
+
+    @model_validator(mode="after")
+    def _window_contains_the_holiday(self) -> "Holiday":
+        """A fixed holiday's window must hold its day. (An nth-weekday holiday moves, so its
+        window is clamped to the day instead; see catalog/holidays.py.)"""
+        for value in (self.window_start, self.window_end):
+            if value is not None:
+                month, day_of_month = _month_day(value)
+                if day_of_month > calendar.monthrange(2000, month)[1]:  # leap: Feb 29 is fine
+                    raise ValueError(f"{self.id}: {value} is not a date")
+        if self.rule.type != "fixed":
+            return self
+        holiday = (self.rule.month, self.rule.day)
+        if self.window_start is not None and _month_day(self.window_start) > holiday:
+            raise ValueError(f"{self.id}: window_start {self.window_start} is after the holiday")
+        if self.window_end is not None and _month_day(self.window_end) < holiday:
+            raise ValueError(f"{self.id}: window_end {self.window_end} is before the holiday")
+        return self
+
+
+def _month_day(value: str) -> tuple[int, int]:
+    month, day = value.split("-")
+    return int(month), int(day)
 
 
 class HolidaysFile(Model):

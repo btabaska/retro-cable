@@ -61,6 +61,16 @@
           "title": "Id",
           "type": "string"
         },
+        "intensity": {
+          "default": "normal",
+          "description": "aggressive: movie channels run the holiday's marathon every day of the window, and series channels air their holiday episodes nearly all day",
+          "enum": [
+            "normal",
+            "aggressive"
+          ],
+          "title": "Intensity",
+          "type": "string"
+        },
         "name": {
           "title": "Name",
           "type": "string"
@@ -106,6 +116,34 @@
           "minimum": 1,
           "title": "Window Days",
           "type": "integer"
+        },
+        "window_end": {
+          "anyOf": [
+            {
+              "pattern": "^(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "MM-DD the window closes, on or after the holiday",
+          "title": "Window End"
+        },
+        "window_start": {
+          "anyOf": [
+            {
+              "pattern": "^(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "MM-DD the window opens, in the holiday's year; replaces window_days",
+          "title": "Window Start"
         }
       },
       "required": [

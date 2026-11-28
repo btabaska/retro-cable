@@ -1,6 +1,12 @@
 # yaml-language-server: $schema=schema/holidays.schema.json
 # Holiday calendar. Rules: fixed (month/day) or nth_weekday (n, weekday, month).
 # window_days: days before the holiday (inclusive of the day) when tagged items are favored.
+# window_start / window_end ("MM-DD", optional): an explicit window instead, which must hold the
+#   holiday; the end may fall after it.
+# intensity: normal (default) | aggressive. Aggressive, inside the window: movie channels run
+#   the holiday marathon every day (their own holiday movies, then any channel's, when they add
+#   up to 4 hours; on the day itself whatever there is), and on `on` channels a show with
+#   holiday episodes is 20x likelier to be picked and airs one not seen in the last 4 hours.
 # mode per channel: on | specials_only | off. Default applies when a channel isn't listed.
 #   on             tagged episodes are preferred, and holiday movies and specials air in prime
 #   specials_only  holiday movies and specials air in prime; episodes are not preferred
@@ -32,15 +38,28 @@ holidays:
     strength: medium
     default_mode: "on"
 
+  # Brandon, Nov 28 2026: "turn on the Christmas holiday for the scheduler and make it
+  # aggressive. I want wall to wall christmas movies and tv episodes starting now."
+  # To turn it back down: intensity: normal, and drop window_start/window_end (25 days, Dec 1-25).
   - id: christmas
     name: Christmas
     rule: { type: fixed, month: 12, day: 25 }
     window_days: 25
+    window_start: "11-28"
+    window_end: "12-26"
     strength: strong
+    intensity: aggressive
     default_mode: "on"
     tagged:
       - { title: "Rudolph the Red-Nosed Reindeer", kind: special, channel: kpix }
       - { title: "Frosty the Snowman", kind: special, channel: kpix }
+      # Christmas movies whose titles the keywords miss.
+      - { title: "Santa Baby", kind: movie, premiere: 2006 }
+      - { title: "Snowglobe", kind: movie, premiere: 2007 }
+      - { title: "Holiday in Handcuffs", kind: movie, premiere: 2007 }
+      - { title: "Like Father, Like Santa", kind: movie, premiere: 1998 }
+      - { title: "Snow", kind: movie, premiere: 2004 }
+      - { title: "Snow 2: Brain Freeze", kind: movie, premiere: 2008 }
 
   - id: new-years-eve
     name: New Year's Eve
