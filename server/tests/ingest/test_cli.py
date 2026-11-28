@@ -50,6 +50,26 @@ def test_scan_needs_a_root(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--tv" in capsys.readouterr().err
 
 
+def test_scan_passes_over_the_files_on_a_skip_list(
+    tmp_path: Path, make_catalog: MakeCatalog, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tv = tmp_path / "tv" / "The Simpsons (1989)" / "Season 01"
+    tv.mkdir(parents=True)
+    bad = tv / "The Simpsons (1989) - S01E01 - Simpsons Roasting.mkv"
+    bad.write_bytes(b"x")
+    (tv / "The Simpsons (1989) - S01E02 - Bart the Genius.mkv").write_bytes(b"x")
+    skip = tmp_path / "skip-sources.txt"
+    skip.write_text(f"# Japanese-only (Nov 28 2026)\n{bad}\n\n")
+    args = ["scan", "--db", str(tmp_path / "rc.db"), "--catalog", str(make_catalog()),
+            "--tv", str(tmp_path / "tv"), "--no-probe"]  # fmt: skip
+    assert cli.main([*args, "--skip-sources", str(skip)]) == 0
+    out = json.loads(capsys.readouterr().out)["tv"]
+    assert (out["episodes"], out["skipped"]) == (1, 1)
+    # A missing list skips nothing (the rig has none until one is needed).
+    assert cli.main([*args, "--skip-sources", str(tmp_path / "none.txt")]) == 0
+    assert json.loads(capsys.readouterr().out)["tv"]["episodes"] == 2
+
+
 def test_scan_then_normalize_dry_run(
     tmp_path: Path,
     make_catalog: MakeCatalog,

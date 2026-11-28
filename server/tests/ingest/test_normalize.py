@@ -288,6 +288,50 @@ def test_command_refuses_a_source_with_no_english_audio() -> None:
         build_command(Path("a.mkv"), Path("a.mp4"), french, "x264")
 
 
+@pytest.mark.parametrize(
+    ("name", "refused"),
+    [
+        # Sonarr's names end in the release group: a raw is a Japanese TV recording.
+        (
+            "Pokémon (1997) - S20E159 - Ult and Sableye! [WEBDL-1080p][AAC 2.0][x265]-NanakoRaws.mkv",
+            True,
+        ),
+        ("[NanakoRaws]  Pocket Monsters  - 2023 -159 [TVA TV 1080p HEVC AAC].mkv", True),
+        ("Show - S01E01 - Pilot [HDTV-720p]-Raws.mkv", True),
+        ("Show - S01E01 - Pilot [HDTV-720p]-raw.mkv", True),
+        # A title with the word in it is not a group; nor is an ordinary one.
+        ("Raw Toonage (1992) - S01E01 - Pilot [DVD].mkv", False),
+        ("Community - S03E11 - Urban Matrimony [Bluray-1080p][x265]-RARBG.mkv", False),
+        ("[RetroToon] Digimon - S01E01 - And So It Begins.mkv", False),
+    ],
+)
+def test_command_refuses_untagged_audio_in_a_raw_release(name: str, refused: bool) -> None:
+    """NanakoRaws' Pokémon S20E159 had one audio track with no language tag, so it aired in
+    Japanese (Nov 28 2026). Untagged audio in a raw release is not taken for English."""
+    untagged = Probe(60.0, Stream(0, 1920, 1080, Fraction(1)), audio_index=1, untagged_audio=True)
+    if refused:
+        with pytest.raises(ValueError, match="no English audio"):
+            build_command(Path(name), Path("a.mp4"), untagged, "x264")
+    else:
+        build_command(Path(name), Path("a.mp4"), untagged, "x264")
+    tagged = Probe(60.0, Stream(0, 1920, 1080, Fraction(1)), audio_index=1)
+    build_command(Path(name), Path("a.mp4"), tagged, "x264")  # English (or said nothing) is kept
+
+
+@pytest.mark.parametrize(
+    ("languages", "untagged"),
+    [(["und"], True), ([""], True), (["und", ""], True), (["iii"], True), (["eng"], False),
+     (["und", "eng"], False), (["jpn"], False), ([], False)],
+)  # fmt: skip
+def test_parse_probe_notes_audio_that_names_no_language(
+    languages: list[str], untagged: bool
+) -> None:
+    streams = [{"index": i + 1, "codec_type": "audio", "tags": {"language": lang}}
+               for i, lang in enumerate(languages)]  # fmt: skip
+    video = {"index": 0, "codec_type": "video", "width": 720, "height": 480}
+    assert parse_probe(probe_json(video, *streams)).untagged_audio is untagged
+
+
 def test_command_without_audio_and_with_a_trial_limit() -> None:
     silent = Probe(duration=60.0, video=Stream(0, 1920, 1080, Fraction(1)), audio_index=None)
     cmd = build_command(Path("a.mkv"), Path("a.mp4"), silent, "x264", max_seconds=120)
