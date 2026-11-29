@@ -153,6 +153,9 @@ def _parser() -> argparse.ArgumentParser:
                       help="skip show folders no channel carries (default: keep)")  # fmt: skip
     scan.add_argument("--no-probe", action="store_true",
                       help="don't measure new or changed files with ffprobe")  # fmt: skip
+    scan.add_argument("--skip-sources", type=Path, metavar="FILE",
+                      help="file paths to pass over, one per line (# comments); a missing "
+                           "file skips nothing")  # fmt: skip
     return parser
 
 
@@ -219,7 +222,8 @@ def main(argv: list[str]) -> int:
         mini = _mini_items(args) if args.tv or args.movies else []
         if args.tv:
             out["tv"] = asdict(scan_tv(db, args.tv, catalog, now, carried_only=args.carried_only,
-                                       probe=measure, extra=mini))  # fmt: skip
+                                       probe=measure, extra=mini,
+                                       skip=_skip_list(args.skip_sources)))  # fmt: skip
         if args.movies:
             found = scan_movies(db, args.movies, catalog, now, probe=measure, extra=mini)
             out["movies"] = asdict(found)
@@ -290,6 +294,14 @@ def _arr(name: str) -> Request | None:
     # The twins answer slowly for hours while they import season packs (Nov 9 2026).
     timeout = float(os.environ.get("RC_ARR_TIMEOUT", "120"))
     return json_request(url, {"X-Api-Key": key}, timeout=timeout) if url and key else None
+
+
+def _skip_list(path: Path | None) -> set[str]:
+    """The paths in a skip list: one per line, blank lines and `#` comments ignored."""
+    if path is None or not path.is_file():
+        return set()
+    lines = (line.strip() for line in path.read_text().splitlines())
+    return {line for line in lines if line and not line.startswith("#")}
 
 
 def _mini_items(args: argparse.Namespace) -> list[dict[str, object]]:

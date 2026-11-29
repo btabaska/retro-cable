@@ -47,7 +47,8 @@ cycle() {
     log "$tv is empty: the TV share is not mounted; skipping this cycle"
     return 1
   fi
-  local scan=(scan --tv "$tv" --no-probe)
+  # Sources that can't air (Japanese-only, broken) and have a better copy in another root.
+  local scan=(scan --tv "$tv" --no-probe --skip-sources "$data/skip-sources.txt")
   # The Live TV downloads live in the media share, checked above, so an empty folder there
   # really is empty (everything converted and its originals deleted): scan it anyway.
   if [[ -d $livetv_tv ]]; then
