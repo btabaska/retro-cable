@@ -46,8 +46,31 @@ def test_halloween_window_is_the_seven_days_up_to_it(tagger: Tagger) -> None:
     assert window(holiday(tagger, "halloween"), 1998) == (date(1998, 10, 25), date(1998, 10, 31))
     # The season is the whole month up to the holiday.
     assert season(holiday(tagger, "halloween"), 1998) == (date(1998, 10, 1), date(1998, 10, 31))
-    # Christmas' 25-day window already starts on the 1st.
-    assert season(holiday(tagger, "christmas"), 2003) == (date(2003, 12, 1), date(2003, 12, 25))
+
+
+def test_christmas_is_aggressive_from_nov_28_to_dec_26(tagger: Tagger) -> None:
+    # Brandon, Nov 28 2026: "wall to wall christmas movies and tv episodes starting now".
+    christmas = holiday(tagger, "christmas")
+    assert christmas.intensity == "aggressive"
+    assert window(christmas, 2003) == (date(2003, 11, 28), date(2003, 12, 26))
+    assert season(christmas, 2003) == (date(2003, 11, 28), date(2003, 12, 26))
+    assert window(christmas, 1996) == (date(1996, 11, 28), date(1996, 12, 26))
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Santa Baby",
+        "Snowglobe",
+        "Holiday in Handcuffs",
+        "Like Father, Like Santa",
+        "Snow",
+        "Snow 2: Brain Freeze",
+        "The Ghosts of Christmas Eve",
+    ],
+)
+def test_christmas_movies_the_keywords_miss_are_tagged(tagger: Tagger, title: str) -> None:
+    assert "christmas" in tagger.tags("x", "movie", title)
 
 
 def test_calendar_on_a_date(tagger: Tagger) -> None:

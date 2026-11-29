@@ -110,7 +110,7 @@ The scheduler's inputs are six YAML files in `catalog/`. Each starts with a `yam
 | File | Required | Holds |
 | --- | --- | --- |
 | `channels.yaml` | yes | Timezone, year range, channels: type (network, marathon, movie), launch, library, playlist, year-ranged identity (number, call sign, network), blocks, authenticity, transplant mark, bumper length |
-| `holidays.yaml` | yes | Holidays: fixed or nth-weekday rule (n = -1 for the last), window, strength, default mode, per-channel modes, tagged items |
+| `holidays.yaml` | yes | Holidays: fixed or nth-weekday rule (n = -1 for the last), window (`window_days`, or `window_start`/`window_end` as `MM-DD`), strength, intensity (`normal` or `aggressive`), default mode, per-channel modes, tagged items |
 | `carriage.yaml` | no | Which show or movie airs on which channel from when until when, optionally in a block, with a weight and tags |
 | `synthetic.yaml` | no | Transplants: a synthetic ("pretend") premiere inside 1990–2010 for one show on one channel |
 | `overrides.yaml` | no | Per show: Plex title, US debut, per-episode air dates, holiday tags, exclude, seasonal, and (M4) the lineup's TMDB id (`tv:N` / `movie:N`), first-aired year, `part_of` (the seasons of another series it is; see `scheduler.md`) and `episodes_of` (a TV movie TheTVDB files as episodes of a series: `{ show, tvdb_id?, episodes: [S04E17, …] }`, `tvdb_id` when no channel carries the series, joined on the rig by `ingest assemble`, see `ops.md`) |
@@ -197,7 +197,7 @@ The scheduler's inputs are six YAML files in `catalog/`. Each starts with a `yam
 
 ## Implemented (Phase 7: holidays)
 
-- `holidays.yaml` has Halloween, Thanksgiving, Christmas, New Year's Eve, Valentine's Day, St. Patrick's Day and Independence Day. Halloween lists the Halloween DCOMs the keywords miss (Under Wraps, Twitches) and Christmas lists Rudolph and Frosty as `special`s. The St. Patrick's Day config shows per-channel modes (`specials_only` by default, `on` for the Disney channels).
+- `holidays.yaml` has Halloween, Thanksgiving, Christmas, New Year's Eve, Valentine's Day, St. Patrick's Day and Independence Day. Halloween lists the Halloween DCOMs the keywords miss (Under Wraps, Twitches) and Christmas lists Rudolph and Frosty as `special`s and the Christmas movies the keywords miss (Santa Baby, Snowglobe, Holiday in Handcuffs, Like Father Like Santa, Snow, Snow 2), and since Nov 28 2026 is `aggressive` from Nov 28 to Dec 26 (`scheduler.md`). The St. Patrick's Day config shows per-channel modes (`specials_only` by default, `on` for the Disney channels).
 - `overrides.yaml` gains `seasonal: true` per show: a holiday specials show whose episodes air only in their holiday's season. The Peanuts holiday specials are marked.
 - Tagging is at read time, not in the database, like overrides and synthetic dates: the tagger runs over the library's titles whenever the scheduler is built, so editing a keyword or override never needs a re-import. The plan's "classification pass at ingest" with a review list for low-confidence tags is not built; the keyword tagger plus overrides covers it until a local model joins in Phase 11. How tags and seasons drive the schedule is in `scheduler.md` (Phase 7).
 - The demo seed titles every episode that airs in the week up to a holiday for it ("Episode 57: Halloween"), gives the Peanuts specials their real titles and dates, and gives the holiday DCOMs their real premieres (Halloweentown 1998-10-17).
