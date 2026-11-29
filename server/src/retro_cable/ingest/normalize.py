@@ -70,6 +70,9 @@ class Probe:
     # The first audio language when every track names one and none is English (a dub-only
     # rip): build_command refuses it rather than air it.
     foreign_audio: str | None = None
+    # No track is tagged English and none names a dub language ("", "und", a mislabel): fine
+    # on its own, but build_command refuses it in a raw release.
+    untagged_audio: bool = False
 
 
 ENGLISH = ("eng", "en")
@@ -153,12 +156,34 @@ def parse_probe(data: dict[str, Any]) -> Probe:
         for _, lang in audio
     )
     foreign = audio[0][1] if named and not english else None
+    untagged = bool(audio) and not english and foreign is None
     duration = float(data.get("format", {}).get("duration") or 0)
     kept = [lengths.get(i) for i in (video.index if video else None, pick) if i is not None]
     if kept and all(kept):
         longest = max(x for x in kept if x)
         duration = min(duration, longest) if duration > 0 else longest
-    return Probe(duration=duration, video=video, audio_index=pick, foreign_audio=foreign)
+    return Probe(
+        duration=duration,
+        video=video,
+        audio_index=pick,
+        foreign_audio=foreign,
+        untagged_audio=untagged,
+    )
+
+
+# A raw is a Japanese TV recording (NanakoRaws, Ohys-Raws): its group, in front in brackets as
+# released or last after Sonarr renames it (`... [WEBDL-1080p]-NanakoRaws.mkv`), ends in "raw(s)".
+_RAW_GROUP = re.compile(r"raws?$", re.I)
+
+
+def raw_release(name: str) -> bool:
+    """Whether a file name says it is a raw release. Only the group's places count, so a
+    title with the word in it (`Raw Toonage`) isn't one."""
+    stem = Path(name).stem
+    groups = re.findall(r"^\s*\[([^\]]+)\]", stem)
+    if "-" in stem:
+        groups.append(stem.rsplit("-", 1)[1])
+    return any(_RAW_GROUP.search(g.strip()) for g in groups)
 
 
 # How far before the container's end to look for the last picture and sound packets.
@@ -341,6 +366,8 @@ def build_command(
         raise ValueError(f"{src.name}: no video stream")
     if info.foreign_audio is not None:
         raise ValueError(f"{src.name}: no English audio (only {info.foreign_audio})")
+    if info.untagged_audio and raw_release(src.name):
+        raise ValueError(f"{src.name}: no English audio (untagged, in a raw release)")
     width, height = info.video.width, info.video.height
     # bwdif only touches frames flagged interlaced (DVD and broadcast rips); progressive passes.
     filters = ["bwdif=mode=send_frame:deint=interlaced"]

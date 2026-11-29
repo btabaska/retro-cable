@@ -482,6 +482,39 @@ def test_scan_reads_several_roots_as_one_library(
     assert rows(db, "SELECT id, file_path FROM episodes ORDER BY id") == before
 
 
+def test_a_skipped_source_gives_way_to_the_next_roots_copy(
+    db: sqlite3.Connection, tree: Path, livetv: Path, make_catalog: MakeCatalog
+) -> None:
+    """Plex's Cardcaptors S03E18-22 are Japanese-only and sonarr-livetv has dual-audio copies,
+    but Plex's copy always won (Nov 28 2026). A skipped file is passed over, as if not there."""
+    catalog = load_catalog(make_catalog())
+    plex = (
+        tree / "The Simpsons/Season 01/The Simpsons (1989) - S01E01 - Simpsons Roasting [WEBDL].mkv"
+    )
+    webdl = (
+        tree / "The Simpsons/Season 01/The Simpsons (1989) - S01E02 - Bart the Genius [WEBDL].mkv"
+    )
+    scan_tv(db, [tree, livetv], catalog)
+    stats = scan_tv(db, [tree, livetv], catalog, skip={str(plex), str(webdl)})
+    assert rows(
+        db,
+        "SELECT season, episode, file_path FROM episodes WHERE show_id = 'the-simpsons'"
+        " AND season = 1 ORDER BY episode",
+    ) == [
+        (1, 1, str(livetv / "The Simpsons (1989)/Season 01/The Simpsons (1989) - S01E01 - Simpsons Roasting.mkv")),
+        (1, 2, str(tree / "The Simpsons/The.Simpsons.S01.DVDRip/The.Simpsons.S01E02.DVDRip.avi")),
+    ]  # fmt: skip
+    assert stats.skipped == 2
+
+    # The last copy skipped: the episode is detached, like a file that's gone.
+    dvdrip = tree / "The Simpsons/The.Simpsons.S01.DVDRip/The.Simpsons.S01E02.DVDRip.avi"
+    scan_tv(db, [tree, livetv], catalog, skip={str(webdl), str(dvdrip)})
+    assert rows(
+        db,
+        "SELECT file_path FROM episodes WHERE show_id = 'the-simpsons' AND season = 1 AND episode = 2",
+    ) == [(None,)]
+
+
 @pytest.mark.parametrize("state", ["empty", "missing"])
 def test_an_empty_or_missing_root_detaches_nothing_from_another_root(
     db: sqlite3.Connection, tree: Path, livetv: Path, make_catalog: MakeCatalog, state: str

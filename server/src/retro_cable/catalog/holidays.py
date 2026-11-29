@@ -1,11 +1,14 @@
 """Holiday dates, windows and tags (Phase 7).
 
 A holiday's **window** is the `window_days` up to and including the holiday (Halloween with
-7 days: Oct 25-31). Inside it, a channel whose mode is `on` prefers its shows' tagged episodes
-and both `on` and `specials_only` channels get holiday movies and specials in prime time.
+7 days: Oct 25-31), or `window_start`..`window_end` when set (Christmas: Nov 28-Dec 26).
+Inside it, a channel whose mode is `on` prefers its shows' tagged episodes and both `on` and
+`specials_only` channels get holiday movies and specials in prime time. An `aggressive`
+holiday goes further (see the engine): marathons on movie channels every day of the window,
+and holiday episodes nearly all day.
 
-A holiday's **season** is its window or, if longer, the holiday's month up to the holiday
-(Halloween: Oct 1-31). Seasonal items (holiday movies, and tagged episodes of shows marked
+A holiday's **season** is its window or, if longer, the holiday's month up to the window's
+end (Halloween: Oct 1-31). Seasonal items (holiday movies, and tagged episodes of shows marked
 `seasonal` in overrides.yaml, like the Peanuts specials) only air inside one of their seasons,
 so A Charlie Brown Christmas never turns up in July.
 
@@ -85,6 +88,16 @@ DESCRIPTION_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 STRENGTH_BOOST = {"low": 1.5, "medium": 2.0, "strong": 3.0}
 
+# `intensity: aggressive` (Brandon, Nov 28 2026: "wall to wall christmas movies and tv
+# episodes"). A show with holiday episodes left is this much likelier to be picked, whatever
+# the strength; a holiday episode can air again once it hasn't for this many hours, so the
+# evening isn't used up by the morning; and a movie channel runs the holiday marathon on a day
+# of the window other than the holiday itself only when its movies (borrowed ones included)
+# add up to this many hours, so a lone title doesn't loop all day.
+AGGRESSIVE_BOOST = 20.0
+AGGRESSIVE_RERUN_HOURS = 4
+MARATHON_MIN_HOURS = 4
+
 
 def normalize(text: str) -> str:
     curly = text.replace("\N{RIGHT SINGLE QUOTATION MARK}", "'")
@@ -129,14 +142,28 @@ def holiday_date(holiday: Holiday, year: int) -> date:
     return day
 
 
+def _on(month_day: str, year: int) -> date:
+    """An MM-DD in `year`; Feb 29 falls back to Feb 28 outside leap years."""
+    month, day = (int(x) for x in month_day.split("-"))
+    return date(year, month, min(day, calendar.monthrange(year, month)[1]))
+
+
 def window(holiday: Holiday, year: int) -> tuple[date, date]:
-    end = holiday_date(holiday, year)
-    return end - timedelta(days=holiday.window_days - 1), end
+    """`window_start`..`window_end` when set, else the `window_days` up to the holiday. A
+    window always holds the holiday (an nth-weekday holiday that moves past a fixed start or
+    end is clamped to its day)."""
+    day = holiday_date(holiday, year)
+    if holiday.window_start is not None:
+        start = min(_on(holiday.window_start, year), day)
+    else:
+        start = day - timedelta(days=holiday.window_days - 1)
+    end = max(_on(holiday.window_end, year), day) if holiday.window_end is not None else day
+    return start, end
 
 
 def season(holiday: Holiday, year: int) -> tuple[date, date]:
     start, end = window(holiday, year)
-    return min(start, end.replace(day=1)), end
+    return min(start, holiday_date(holiday, year).replace(day=1)), end
 
 
 def _within(span: tuple[date, date], day: date) -> bool:
