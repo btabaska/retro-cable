@@ -205,7 +205,11 @@ def test_rig_worker_scans_then_normalizes_in_priority_order(tmp_path: Path) -> N
     code, log, _ = _run_worker(tmp_path, media, tv)
     assert code == 0
     pythons = [line for line in log.splitlines() if line.startswith("python")]
-    assert pythons[0] == f"python -m retro_cable.ingest scan --tv {tv} --no-probe"
+    skip = tmp_path / "data/skip-sources.txt"
+    assert (
+        pythons[0]
+        == f"python -m retro_cable.ingest scan --tv {tv} --no-probe --skip-sources {skip}"
+    )
     assert pythons[1] == (
         "python -m retro_cable.ingest normalize --order priority --encoder auto --manifest"
         " --for-minutes 360"
@@ -290,7 +294,8 @@ def test_rig_worker_also_scans_the_live_tv_downloads(tmp_path: Path) -> None:
     code, log, _ = _run_worker(tmp_path, media, tv)
     assert code == 0
     assert _pythons(log)[0] == (
-        f"python -m retro_cable.ingest scan --tv {tv} --no-probe --tv {media}/sources/tv"
+        f"python -m retro_cable.ingest scan --tv {tv} --no-probe"
+        f" --skip-sources {tmp_path}/data/skip-sources.txt --tv {media}/sources/tv"
         f" --movies {media}/sources/movies"
     )
 

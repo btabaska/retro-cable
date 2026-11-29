@@ -22,7 +22,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -235,6 +235,7 @@ class ScanStats:
     unmatched_folders: list[str] = field(default_factory=list)  # stored nowhere
     unparsed: list[str] = field(default_factory=list)
     missing_roots: list[str] = field(default_factory=list)  # skipped: nothing detached
+    skipped: int = 0  # files on the skip list, passed over
 
 
 @dataclass(frozen=True)
@@ -395,9 +396,13 @@ def _collect(
     return files, found
 
 
-def _best(found: list[_Found], stats: ScanStats) -> dict[tuple[int, int], _Found]:
-    best = _pick(found)
-    stats.duplicates += len(found) - len(best)
+def _best(
+    found: list[_Found], stats: ScanStats, skip: Collection[str] = ()
+) -> dict[tuple[int, int], _Found]:
+    kept = [f for f in found if str(f.path) not in skip]
+    stats.skipped += len(found) - len(kept)
+    best = _pick(kept)
+    stats.duplicates += len(kept) - len(best)
     return best
 
 
@@ -506,6 +511,7 @@ def scan_tv(
     carried_only: bool = False,
     probe: SourceProbe | None = None,
     extra: Iterable[Mapping[str, Any]] = (),
+    skip: Collection[str] = (),
 ) -> ScanStats:
     """Attach every show's episode files under `root` (one root, or several read as one
     library: see the module docstring). Air dates are left alone.
@@ -520,6 +526,9 @@ def scan_tv(
 
     `extra` is the mini's /api/admin/library items: shows on its /admin channels are carried
     too, under its ids, with its year for telling a remake apart.
+
+    `skip` holds file paths to pass over, as if they weren't there: a copy that can't be
+    aired (Japanese-only, broken) then gives way to another root's copy, or is detached.
     """
     stats = ScanStats()
     extra = list(extra)
@@ -565,7 +574,7 @@ def scan_tv(
             show.found += found
 
     for slug, show in shows.items():
-        best = _best(show.found, stats)
+        best = _best(show.found, stats, skip)
         _store(db, slug, titles.get(slug, show.folders[0].name), show.year(), best, now, probe)
         seen |= {(slug, str(f.path)) for f in best.values()}
         stats.shows += 1
@@ -587,7 +596,7 @@ def scan_tv(
         else:
             ids[i], title = _new_id(group.title, group.year, taken)
             taken.add(ids[i])
-        best = _best(group.found, stats)
+        best = _best(group.found, stats, skip)
         _store(db, ids[i], title, year, best, now, probe)
         seen |= {(ids[i], str(f.path)) for f in best.values()}
         stats.uncarried += [f.name for f in group.folders]
