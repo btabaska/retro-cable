@@ -1194,3 +1194,92 @@ def test_release_cli_prints_what_it_released_and_never_the_key(
     assert cli.main(["release", "--db", str(tmp_path / "rig.db")]) == 2, "needs --livetv-tv"
     monkeypatch.delenv("RC_SONARR_LIVETV_URL")
     assert cli.main(args) == 1
+
+
+def test_a_present_series_with_no_episodes_is_refreshed(
+    library: sqlite3.Connection, make_catalog: MakeCatalog
+) -> None:
+    """17 series added on Nov 8 2026 still had no episodes three weeks later: their first
+    refresh never happened, so Sonarr had nothing to search for, and acquire called them
+    present. It still does, but asks for the refresh."""
+    xmen = {"id": 4, "title": "X-Men", "tvdbId": 76115, "tmdbId": 0, "monitored": True}
+    sonarr = FakeArr("series", lookups=SONARR_LOOKUPS, existing=[xmen])
+    out = _run(library, make_catalog, sonarr, None)
+    assert "x-men" in out["shows"]["present"]
+    assert out["shows"]["refreshed"] == [{"id": "x-men", "title": "X-Men"}]
+    assert {"name": "RefreshSeries", "seriesId": 4} in sonarr.commands
+
+    dry = FakeArr("series", lookups=SONARR_LOOKUPS, existing=[xmen])
+    assert _run(library, make_catalog, dry, None, dry_run=True)["shows"]["refreshed"]
+    assert dry.commands == []
+
+
+def test_a_present_series_with_nothing_monitored_and_no_files_is_monitored_again(
+    library: sqlite3.Connection, make_catalog: MakeCatalog
+) -> None:
+    """After that late refresh, none of the 17 had a monitored episode: the add's "monitor
+    all" had come and gone. Acquire monitors them all again (trim_seasons then drops the
+    seasons that can never air). A series with anything monitored or on disk, or that is
+    unmonitored itself, was left that way on purpose."""
+    xmen = {"id": 4, "title": "X-Men", "tvdbId": 76115, "tmdbId": 0, "monitored": True}
+    eps = [{"id": 40, "seasonNumber": 1, "episodeNumber": 1, "monitored": False},
+           {"id": 41, "seasonNumber": 1, "episodeNumber": 2, "monitored": False}]  # fmt: skip
+    sonarr = FakeArr("series", lookups=SONARR_LOOKUPS, existing=[xmen], episodes={4: eps})
+    out = _run(library, make_catalog, sonarr, None)
+    assert out["shows"]["remonitored"] == [{"id": "x-men", "title": "X-Men"}]
+    assert {"series": [{"id": 4, "monitored": True}],
+            "monitoringOptions": {"monitor": "all"}} in sonarr.posted  # fmt: skip
+
+    for series_, episodes in (
+        (xmen, [eps[0] | {"monitored": True}, eps[1]]),
+        (xmen, [eps[0] | {"hasFile": True}, eps[1]]),
+        (xmen | {"monitored": False}, eps),
+    ):
+        left = FakeArr("series", lookups=SONARR_LOOKUPS, existing=[series_],
+                       episodes={4: episodes})  # fmt: skip
+        again = _run(library, make_catalog, left, None)
+        assert again["shows"]["remonitored"] == [] and again["shows"]["refreshed"] == []
+        assert not [p for p in left.posted if "monitoringOptions" in p]
+        assert "RefreshSeries" not in [c["name"] for c in left.commands]
+
+
+DEXTER = {"id": 3, "title": "Dexter's Laboratory", "year": 1996, "tvdbId": 77992, "tmdbId": 0,
+          "path": "/tv/Dexter's Laboratory (1996)", "monitored": True, "seasons": []}  # fmt: skip
+
+
+def test_episodes_the_rig_encoded_and_deleted_are_unmonitored(
+    library: sqlite3.Connection, make_catalog: MakeCatalog
+) -> None:
+    """Sonarr's "unmonitor deleted episodes" left the 45 Gilligan's Island episodes normalize
+    had deleted (Nov 29 2026) monitored and wanted, for the daily search to fetch again. The
+    rig's database knows which ones it encoded and deleted the download of: Dexter's
+    Laboratory S01E01 in the fixture. Only those are unmonitored."""
+    eps = [{"id": 30, "seasonNumber": 1, "episodeNumber": 1, "monitored": True},
+           {"id": 31, "seasonNumber": 1, "episodeNumber": 2, "monitored": True}]  # fmt: skip
+    sonarr = FakeArr("series", lookups=SONARR_LOOKUPS, existing=[DEXTER], episodes={3: eps})
+    out = _run(library, make_catalog, sonarr, None)
+    assert out["shows"]["unmonitored"] == [
+        {"id": "dexters-laboratory", "title": "Dexter's Laboratory", "episodes": 1}
+    ]
+    assert {"episodeIds": [30], "monitored": False} in sonarr.put
+
+    dry = FakeArr("series", lookups=SONARR_LOOKUPS, existing=[DEXTER], episodes={3: eps})
+    assert _run(library, make_catalog, dry, None, dry_run=True)["shows"]["unmonitored"]
+    assert dry.put == []
+
+    done = [eps[0] | {"monitored": False}, eps[1]]
+    again = FakeArr("series", lookups=SONARR_LOOKUPS, existing=[DEXTER], episodes={3: done})
+    assert _run(library, make_catalog, again, None)["shows"]["unmonitored"] == []
+    assert again.put == []
+
+
+def test_an_encode_whose_source_is_still_there_keeps_its_episode_monitored(
+    library: sqlite3.Connection, make_catalog: MakeCatalog
+) -> None:
+    """Plex's copies are never deleted, and their numbering may not be TheTVDB's (Mission
+    Hill): only an encode whose Live TV download was deleted counts."""
+    library.execute("UPDATE episodes SET source_deleted_at = NULL")
+    eps = [{"id": 30, "seasonNumber": 1, "episodeNumber": 1, "monitored": True}]
+    sonarr = FakeArr("series", lookups=SONARR_LOOKUPS, existing=[DEXTER], episodes={3: eps})
+    assert _run(library, make_catalog, sonarr, None)["shows"]["unmonitored"] == []
+    assert sonarr.put == []

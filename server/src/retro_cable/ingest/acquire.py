@@ -6,8 +6,9 @@ on the mini's /admin channels) that has no source file in any scanned root and n
 added to sonarr-livetv; such a movie to radarr-livetv. Those two are the NAS's Live TV twins
 of the Plex instances: they download into the LiveTV share (`sources/tv`, `sources/movies`),
 which Plex never sees, and they are not Seerr servers. Once an encode is whole, normalize
-deletes the download (see normalize.delete_sources_under), and "unmonitor deleted episodes"
-keeps them from fetching it again.
+deletes the download (see normalize.delete_sources_under). Radarr's "unmonitor deleted movies"
+keeps it from fetching that again; in sonarr-livetv acquire unmonitors the episodes itself
+(unmonitor_encoded).
 
 Rules:
 - A title is identified by an id: the TMDB id the catalog has from Brandon's lineup
@@ -26,6 +27,8 @@ Rules:
   `tvdb_id` (no channel carries it), the seasons holding those episodes are asked of Sonarr
   as for `part_of`, until any of them has files.
 - Titles already in the instance (by tvdbId or tmdbId) are skipped, so a rerun adds nothing.
+  A carried series sonarr-livetv has with nothing to search for is refreshed (no episodes)
+  or monitored again (none monitored, no files): see _fill_empty.
 - An instance whose root folders are not exactly `/tv` (Sonarr) or `/movies` (Radarr) is
   refused before anything is looked up: that is how a Plex instance would look.
 - The quality profile is found by name (`LiveTV SD`), never by id.
@@ -232,6 +235,13 @@ class InstanceReport:
     # Finished downloads taken out of sonarr-livetv's queue (in a dry run: would be): title,
     # and how many files Sonarr had imported from it (see release_imported).
     released: list[dict[str, Any]] = field(default_factory=list)
+    # Present series with nothing to search for (sonarr-livetv; see _fill_empty), in a dry
+    # run: would be. Refreshed: it had no episodes. Remonitored: none monitored, no files.
+    refreshed: list[dict[str, str]] = field(default_factory=list)
+    remonitored: list[dict[str, str]] = field(default_factory=list)
+    # Episodes unmonitored because the rig encoded them and deleted their download (see
+    # unmonitor_encoded): id, title and how many.
+    unmonitored: list[dict[str, Any]] = field(default_factory=list)
     searched_missing: bool = False  # asked to search its missing movies or episodes again
 
 
@@ -405,6 +415,8 @@ def _add(
         record, how = resolved
         ident = int(record[api.id_field])
         if ident in have:
+            if api is SONARR_API:
+                _fill_empty(request, w, records.get(ident) or {}, report, dry_run)
             report.present.append(w.id)
             continue
         entry = {
@@ -430,6 +442,37 @@ def _add(
                 records[ident] = made
         report.added.append(entry)
         have.add(ident)
+
+
+def _fill_empty(
+    request: Request, w: Wanted, record: Mapping[str, Any], report: InstanceReport, dry_run: bool
+) -> None:
+    """A carried show sonarr-livetv already has, but with nothing to search for. With no
+    episodes at all (its first refresh after the add never happened: 17 series added on Nov 8
+    2026 had none three weeks later), ask for a refresh. With episodes, none monitored and no
+    files (the add's "monitor all" never reached them), monitor them all again: trim_seasons
+    then unmonitors the seasons that can never air, and the daily search finds the rest. A
+    series that is itself unmonitored is left alone."""
+    series = record.get("id")
+    if not isinstance(series, int) or not record.get("monitored", True):
+        return
+    try:
+        episodes = request("GET", "/api/v3/episode", {"seriesId": str(series)}, None) or []
+        entry = {"id": w.id, "title": str(record.get("title") or w.title)}
+        if not episodes:
+            if not dry_run:
+                request("POST", "/api/v3/command", None,
+                        {"name": "RefreshSeries", "seriesId": series})  # fmt: skip
+            report.refreshed.append(entry)
+        elif not any(e.get("monitored") or e.get("hasFile") for e in episodes):
+            if not dry_run:
+                request("POST", "/api/v3/seasonpass", None, {
+                    "series": [{"id": series, "monitored": True}],
+                    "monitoringOptions": {"monitor": "all"},
+                })  # fmt: skip
+            report.remonitored.append(entry)
+    except _ERRORS as err:
+        report.failed.append({"id": w.id, "title": w.title, "reason": f"filling: {err}"})
 
 
 def _add_seasons(
@@ -617,6 +660,72 @@ def _cancel(request: Request, queue: list[dict[str, Any]], series: int, late: se
     return cancelled
 
 
+def _carried_as(record: Mapping[str, Any], rules: Airable) -> str | None:
+    """The carried show a sonarr-livetv series is, by its title or its folder's, and year."""
+    folder = PurePosixPath(str(record.get("path") or "")).name
+    keys = (
+        [_key(str(record.get("title") or "")), _key(show_title(folder))]
+        if folder
+        else [_key(str(record.get("title") or ""))]
+    )
+    year = record.get("year")
+    return rules.show(keys, year if isinstance(year, int) else None)
+
+
+def unmonitor_encoded(
+    db: sqlite3.Connection, request: Request, rules: Airable, report: InstanceReport,
+    dry_run: bool,
+) -> None:  # fmt: skip
+    """Unmonitor the sonarr-livetv episodes the rig has encoded and whose download it then
+    deleted (episodes.source_deleted_at: only files under the Live TV downloads are deleted,
+    so these came from sonarr-livetv, numbered as it numbers them). Sonarr's "unmonitor
+    deleted episodes" didn't: on Nov 29 2026 the 45 Gilligan's Island episodes normalize had
+    deleted stayed monitored and wanted, and the daily search (search_missing) would fetch
+    them again. Series some part_of or episodes_of show claims seasons of are left alone:
+    their numbering is another show's."""
+    done: dict[str, set[tuple[int, int]]] = {}
+    for row in db.execute(
+        "SELECT show_id, season, episode FROM episodes"
+        " WHERE source_deleted_at IS NOT NULL AND media_path IS NOT NULL"
+    ):
+        done.setdefault(row["show_id"], set()).add((row["season"], row["episode"]))
+    if not done:
+        return
+    try:
+        listed = request("GET", "/api/v3/series", None, None) or []
+    except _ERRORS as err:
+        report.failed.append({"id": "episodes", "title": "", "reason": f"unmonitoring: {err}"})
+        return
+    for record in listed:
+        ident = _carried_as(record, rules)
+        if (
+            ident is None
+            or ident not in done
+            or ident in rules.claimed
+            or int(record.get("tvdbId") or 0) in rules.claimed_tvdb
+        ):
+            continue
+        try:
+            episodes = request("GET", "/api/v3/episode",
+                               {"seriesId": str(record["id"])}, None) or []  # fmt: skip
+            ids = [
+                int(e["id"])
+                for e in episodes
+                if e.get("monitored")
+                and (e.get("seasonNumber"), e.get("episodeNumber")) in done[ident]
+            ]
+            if not ids:
+                continue
+            if not dry_run:
+                request("PUT", "/api/v3/episode/monitor", None,
+                        {"episodeIds": ids, "monitored": False})  # fmt: skip
+        except (*_ERRORS, AssertionError) as err:
+            report.failed.append({"id": ident, "title": str(record.get("title")),
+                                  "reason": f"unmonitoring: {err}"})  # fmt: skip
+            continue
+        report.unmonitored.append({"id": ident, "title": record.get("title"), "episodes": len(ids)})
+
+
 def trim_seasons(request: Request, rules: Airable, report: InstanceReport, dry_run: bool) -> None:
     """Unmonitor the seasons of carried shows in sonarr-livetv that can never air: they
     began after the last simulated day and the show isn't on moved dates anywhere (a pretend
@@ -639,14 +748,7 @@ def trim_seasons(request: Request, rules: Airable, report: InstanceReport, dry_r
     last = rules.last_day.isoformat()
     queue: list[dict[str, Any]] | None = None
     for record in listed:
-        folder = PurePosixPath(str(record.get("path") or "")).name
-        keys = (
-            [_key(str(record.get("title") or "")), _key(show_title(folder))]
-            if folder
-            else [_key(str(record.get("title") or ""))]
-        )
-        year = record.get("year")
-        ident = rules.show(keys, year if isinstance(year, int) else None)
+        ident = _carried_as(record, rules)
         if ident is None or ident in rules.shifted:
             continue
         keep = rules.claimed.get(ident, frozenset()) | rules.claimed_tvdb.get(
@@ -865,7 +967,10 @@ def acquire(
     _add(RADARR_API, radarr, [w for w in found if w.kind == "movie"], report.movies, dry_run,
          search)  # fmt: skip
     if sonarr is not None and report.shows.error is None:
-        trim_seasons(sonarr, airable(db, catalog, extra), report.shows, dry_run)
+        rules = airable(db, catalog, extra)
+        trim_seasons(sonarr, rules, report.shows, dry_run)
+        # Before the daily search below, which would fetch them again.
+        unmonitor_encoded(db, sonarr, rules, report.shows, dry_run)
     if sonarr is not None and report.shows.error is None and livetv_tv is not None:
         release_imported(sonarr, livetv_tv, report.shows, dry_run)
     for request, instance in ((sonarr, report.shows), (radarr, report.movies)):
