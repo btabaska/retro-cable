@@ -26,11 +26,20 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from retro_cable.catalog import Catalog, effective_dates
-from retro_cable.catalog.holidays import STRENGTH_BOOST, Tagger, holiday_date, mode_for
+from retro_cable.catalog.holidays import (
+    AGGRESSIVE_BOOST,
+    AGGRESSIVE_RERUN_HOURS,
+    MARATHON_MIN_HOURS,
+    STRENGTH_BOOST,
+    Tagger,
+    holiday_date,
+    mode_for,
+)
 from retro_cable.catalog.models import (
     Carriage,
     Channel,
     DayPart,
+    Holiday,
     Identity,
     PowerHour,
     Template,
@@ -77,6 +86,7 @@ class Slot:
     transplant: bool = False
     path: str | None = None  # relative to the media root; None for filler
     holiday: str | None = None  # id of the in-season holiday this program is tagged for
+    summary: str = ""  # the program's description; empty when unknown or not a program
 
     @property
     def seconds(self) -> int:
@@ -116,6 +126,7 @@ class _Holidays:
     inject: frozenset[str]  # holidays in window with mode "on" or "specials_only"
     boost: float  # weight multiplier for a show with preferred episodes left
     prime: bool  # inside prime time, where specials are injected
+    aggressive: bool = False  # a preferred holiday is `aggressive`: reruns after a few hours
 
 
 class Scheduler:
@@ -155,7 +166,9 @@ class Scheduler:
         self._seasonal: set[ProgramKey] = set()
         everything = [p for eps in self._programs.values() for p in eps]
         for p in [*everything, *library.movies.values()]:
-            tags = self.tagger.tags(p.show, p.kind, p.title, p.episode_title, p.season, p.episode)
+            tags = self.tagger.tags(
+                p.show, p.kind, p.title, p.episode_title, p.season, p.episode, p.summary
+            )
             if tags:
                 self._tags[_key(p)] = tags
             if self.tagger.is_seasonal(p.show, p.kind, p.title, tags):
@@ -384,6 +397,7 @@ class Scheduler:
         prefer: set[str] = set()
         inject: set[str] = set()
         boost = 1.0
+        aggressive = False
         for h in self.tagger.on(local.date()).window:
             mode = mode_for(h, channel.id)
             if mode == "off":
@@ -392,6 +406,9 @@ class Scheduler:
             if mode == "on":
                 prefer.add(h.id)
                 boost = max(boost, STRENGTH_BOOST[h.strength])
+                if h.intensity == "aggressive":
+                    aggressive = True
+                    boost = max(boost, AGGRESSIVE_BOOST)
         if not inject:
             return None
         return _Holidays(
@@ -399,6 +416,7 @@ class Scheduler:
             inject=frozenset(inject),
             boost=boost,
             prime=self._prime(channel.id, part, local),
+            aggressive=aggressive,
         )
 
     def _is_special(self, program: Program) -> bool:
@@ -473,9 +491,18 @@ class Scheduler:
             bumper = self._bumper(channel, rng) if slots and slots[-1].kind != "filler" else None
             pick: Pick | None = ((special,), False) if special else None
             if pick is None:
+                if holidays and holidays.aggressive:
+                    # Aggressive: a holiday episode is fresh again once it hasn't aired for a
+                    # few hours, so the evening isn't used up by the morning.
+                    since = t - timedelta(hours=AGGRESSIVE_RERUN_HOURS)
+                    seen: set[ProgramKey] = {
+                        (s.show, s.season, s.episode) for s in slots if s.show and s.end > since
+                    }
+                else:
+                    seen = played_prime if holidays and holidays.prime else played
                 pick = self._pick(
                     channel, part, day, sim_date, candidates, room, rng, aired, slots,
-                    holidays, played_prime if holidays and holidays.prime else played,
+                    holidays, seen,
                 )  # fmt: skip
             if pick is None:
                 t = self._fill(slots, t, end, PAID_PROGRAMMING)
@@ -521,6 +548,7 @@ class Scheduler:
                 transplant=self._is_transplant(channel, program.show),
                 path=program.path,
                 holiday=self._holiday_label(program, sim_date),
+                summary=program.summary,
             )
         )
         return slot_end, ((unit[1:], new) if len(unit) > 1 else None)
@@ -565,33 +593,57 @@ class Scheduler:
         return units
 
     def _marathon(self, channel: Channel, day: date) -> tuple[tuple[Program, str], ...]:
-        """On a holiday itself, a movie channel's holiday marathon: every eligible movie it
-        carries tagged for that holiday, in carriage order (the channel's curated order), with
-        the holiday it airs for. Empty on any other day, or for any other kind of channel."""
+        """A movie channel's holiday marathon: every eligible movie it carries tagged for the
+        holiday, in carriage order (the channel's curated order), with the holiday it airs
+        for. It runs on the holiday itself, and for an `aggressive` holiday on every day of
+        the window, adding (after its own) the holiday's movies carried by any channel on the
+        dial that day; on a day other than the holiday that needs MARATHON_MIN_HOURS of
+        movies. An aggressive marathon starts at a seeded place, so two movie channels don't
+        show the same movie at once. Empty otherwise, and for any other kind of channel."""
         if channel.type != "movie":
             return ()
         today = [
             h
             for h in self.tagger.on(day).window
-            if holiday_date(h, day.year) == day and mode_for(h, channel.id) != "off"
+            if mode_for(h, channel.id) != "off"
+            and (holiday_date(h, day.year) == day or h.intensity == "aggressive")
         ]
+        if not today:
+            return ()
         found: dict[str, tuple[Program, str]] = {}
-        carried = self._carried_on(channel.id, day)
-        for c in self._carriage.get(channel.id, []):
-            movie = self.movie(c.show, channel.id)
-            if (
-                c.kind != "movie"
-                or movie is None
-                or c.show in found
-                or c.show in self._excluded
-                or c not in carried
-                or (not self.all_years and movie.air_date is not None and movie.air_date > day)
-            ):
-                continue
-            label = next((h.id for h in today if h.id in self.tags(movie)), None)
-            if label:
-                found[c.show] = (movie, label)
-        return tuple(found.values())
+
+        def take(rows: list[Carriage], carried: list[Carriage], holidays: list[Holiday]) -> None:
+            for c in rows:
+                movie = self.movie(c.show, channel.id)
+                if (
+                    c.kind != "movie"
+                    or movie is None
+                    or c.show in found
+                    or c.show in self._excluded
+                    or c not in carried
+                    or (not self.all_years and movie.air_date is not None and movie.air_date > day)
+                ):
+                    continue
+                label = next((h.id for h in holidays if h.id in self.tags(movie)), None)
+                if label:
+                    found[c.show] = (movie, label)
+
+        take(self._carriage.get(channel.id, []), self._carried_on(channel.id, day), today)
+        aggressive = [h for h in today if h.intensity == "aggressive"]
+        if aggressive:
+            for other in self.channels_on(day):
+                if other.id != channel.id:
+                    carried = self._carried_on(other.id, day)
+                    take(carried, carried, aggressive)
+        marathon = tuple(found.values())
+        on_the_day = any(holiday_date(h, day.year) == day for h in today)
+        hours = sum(m.seconds for m, _ in marathon) / 3600
+        if not on_the_day and hours < MARATHON_MIN_HOURS:
+            return ()
+        if aggressive and marathon:
+            k = _stable_int(self.seed, channel.id, day) % len(marathon)
+            marathon = marathon[k:] + marathon[:k]
+        return marathon
 
     def _marathon_step(
         self,
@@ -636,6 +688,7 @@ class Scheduler:
                 transplant=self._is_transplant(channel, movie.show),
                 path=movie.path,
                 holiday=holiday,
+                summary=movie.summary,
             )
         )
         return slot_end
