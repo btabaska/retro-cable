@@ -641,8 +641,19 @@ def _queue(request: Request) -> list[dict[str, Any]]:
         page += 1
 
 
+def _untouched(records: list[dict[str, Any]]) -> bool:
+    """Whether a download has fetched nothing yet, by its queue records' size and sizeleft
+    (False when either is missing)."""
+    sizes = [(r.get("size"), r.get("sizeleft")) for r in records]
+    return all(isinstance(s, (int, float)) and isinstance(left, (int, float)) and s > 0
+               and left >= s for s, left in sizes)  # fmt: skip
+
+
 def _cancel(request: Request, queue: list[dict[str, Any]], series: int, late: set[int]) -> int:
-    """Cancel this series' unfinished downloads that hold only `late` seasons."""
+    """Cancel this series' unfinished downloads that hold only `late` seasons. One that has
+    fetched nothing is removed from Deluge. Any other stays there, relabelled for the reaper
+    (changeCategory), since the private trackers count removing a partly downloaded torrent
+    as a hit-and-run (warnings on Nov 30 2026); Sonarr searches for nothing again."""
     downloads: dict[str, list[dict[str, Any]]] = {}
     for r in queue:
         if r.get("seriesId") == series:
@@ -654,8 +665,12 @@ def _cancel(request: Request, queue: list[dict[str, Any]], series: int, late: se
         unfinished = all(r.get("trackedDownloadState") in (None, "downloading")
                          and r.get("status") != "completed" for r in records)  # fmt: skip
         if seasons <= late and unfinished:
-            request("DELETE", f"/api/v3/queue/{records[0]['id']}",
-                    {"removeFromClient": "true", "blocklist": "false"}, None)  # fmt: skip
+            if _untouched(records):
+                params = {"removeFromClient": "true", "blocklist": "false"}
+            else:
+                params = {"removeFromClient": "false", "blocklist": "false",
+                          "skipRedownload": "true", "changeCategory": "true"}  # fmt: skip
+            request("DELETE", f"/api/v3/queue/{records[0]['id']}", params, None)
             cancelled += 1
     return cancelled
 
@@ -731,7 +746,8 @@ def trim_seasons(request: Request, rules: Airable, report: InstanceReport, dry_r
     began after the last simulated day and the show isn't on moved dates anywhere (a pretend
     premiere or a US debut could bring them into range). Seasons a part_of or episodes_of
     show needs are kept. Sonarr then adds no new seasons of that show either, and unfinished
-    downloads holding only those seasons are cancelled. Series no channel carries are left
+    downloads holding only those seasons are cancelled (one that has fetched anything stays
+    in Deluge: see _cancel). Series no channel carries are left
     alone. A season with no air dates is kept."""
     try:
         roots = sorted(

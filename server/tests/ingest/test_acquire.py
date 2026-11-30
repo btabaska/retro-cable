@@ -795,12 +795,20 @@ def test_seasons_first_aired_after_2010_are_unmonitored(
 ) -> None:
     """Simulated years end in 2010, so a season that began later never airs (unless the show
     airs on moved dates: next test). It is unmonitored, Sonarr adds no new seasons, and its
-    unfinished downloads are cancelled; a season that began by 2010 stays."""
+    unfinished downloads are cancelled; a season that began by 2010 stays. A cancelled
+    download that has downloaded anything stays in Deluge (private trackers count removing
+    it as a hit-and-run), relabelled for the reaper."""
     queue = [
-        # A queued pack of season 23 only: cancelled.
+        # A queued pack of season 23 only, nothing downloaded yet: cancelled and removed.
         {"id": 50, "seriesId": 1, "downloadId": "a", "seasonNumber": 23, "status": "queued",
-         "trackedDownloadState": "downloading"},
+         "trackedDownloadState": "downloading", "size": 100, "sizeleft": 100},
         {"id": 51, "seriesId": 1, "downloadId": "a", "seasonNumber": 23, "status": "queued",
+         "trackedDownloadState": "downloading", "size": 100, "sizeleft": 100},
+        # Season 23 only, partly downloaded: cancelled, kept in Deluge.
+        {"id": 55, "seriesId": 1, "downloadId": "d", "seasonNumber": 23, "status": "downloading",
+         "trackedDownloadState": "downloading", "size": 100, "sizeleft": 40},
+        # Season 23 only, progress unknown: cancelled, kept in Deluge.
+        {"id": 56, "seriesId": 1, "downloadId": "e", "seasonNumber": 23, "status": "queued",
          "trackedDownloadState": "downloading"},
         # Finished, or also holding season 22: left alone.
         {"id": 52, "seriesId": 1, "downloadId": "b", "seasonNumber": 23, "status": "completed",
@@ -814,15 +822,19 @@ def test_seasons_first_aired_after_2010_are_unmonitored(
                      lookups=SONARR_LOOKUPS)  # fmt: skip
     out = _trim(library, make_catalog, sonarr)
     assert out["shows"]["trimmed"] == [
-        {"id": "the-simpsons", "title": "The Simpsons", "seasons": [23], "cancelled": 1}
+        {"id": "the-simpsons", "title": "The Simpsons", "seasons": [23], "cancelled": 3}
     ]
     (put,) = [p for p in sonarr.put if p.get("id") == 1]
     assert {x["seasonNumber"]: x["monitored"] for x in put["seasons"]} == {
         1: True, 22: True, 23: False,
     }  # fmt: skip
     assert put["monitorNewItems"] == "none"
+    keep = {"removeFromClient": "false", "blocklist": "false", "skipRedownload": "true",
+            "changeCategory": "true"}  # fmt: skip
     assert sonarr.deleted == [
-        ("/api/v3/queue/50", {"removeFromClient": "true", "blocklist": "false"})
+        ("/api/v3/queue/50", {"removeFromClient": "true", "blocklist": "false"}),
+        ("/api/v3/queue/55", keep),
+        ("/api/v3/queue/56", keep),
     ]
     # Run again: nothing left to trim.
     done = live("The Simpsons", 1, 71663, 1989, [1, 22]) | {"seasons": put["seasons"]}
