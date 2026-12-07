@@ -7,6 +7,10 @@ through the arbiter; it uses NVENC only when every sample is idle, there is room
 encoder session, and no image job is queued. Anything else, including an unreadable GPU,
 means libx264 on the CPU (the worker runs at nice 19 / idle I/O class).
 
+The idle bar is `MAX_UTIL` unless `--gpu-max-util` / `RC_GPU_MAX_UTIL` moves it: under Windows
+(WDDM) nvidia-smi reads 11-16% at idle clocks while the desktop uses under 1%, so the rig's
+Windows mode raises it.
+
 NVENC runs on the card's separate encoder block and needs a few hundred MiB, so an encode
 that has started doesn't slow a model that loads later; it is not interrupted.
 """

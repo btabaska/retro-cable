@@ -346,6 +346,31 @@ def test_normalize_rig_flags_pass_a_chooser_an_order_and_a_manifest_hook(
     assert (tmp_path / "media/manifest.json").is_file(), "the final manifest is written"
 
 
+@pytest.mark.parametrize(
+    ("env", "flag", "want"),
+    [(None, [], 10), ("25", [], 25), ("25", ["--gpu-max-util", "30"], 30)],
+)
+def test_normalize_gpu_max_util_comes_from_the_flag_or_rc_gpu_max_util(
+    tmp_path: Path,
+    make_catalog: MakeCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    env: str | None,
+    flag: list[str],
+    want: int,
+) -> None:
+    if env is None:
+        monkeypatch.delenv("RC_GPU_MAX_UTIL", raising=False)
+    else:
+        monkeypatch.setenv("RC_GPU_MAX_UTIL", env)
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(cli, "choose_encoder", lambda **kw: seen.update(kw) or (lambda: "x264"))
+    monkeypatch.setattr(cli, "normalize", lambda db, media, **kw: _capture(kw))
+    args = ["normalize", "--db", str(tmp_path / "rig.db"), "--catalog", str(make_catalog()),
+            "--media-dir", str(tmp_path / "media"), "--all", "--encoder", "auto", *flag]  # fmt: skip
+    assert cli.main(args) == 0
+    assert seen["max_util"] == want
+
+
 def test_normalize_for_minutes_sets_a_deadline(
     tmp_path: Path, make_catalog: MakeCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
