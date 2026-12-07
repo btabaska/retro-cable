@@ -30,6 +30,8 @@ services:
       RC_CODEC: ${RC_CODEC:-hevc}
       # ComfyUI's queue, through the gpu-arbiter: an image job in flight means x264.
       RC_GPU_QUEUE_URL: ${RC_GPU_QUEUE_URL:-http://host.docker.internal:8189}
+      # auto's idle bar, in nvidia-smi utilization %. 10 on Linux; Windows (WDDM) idles at 11-16.
+      RC_GPU_MAX_UTIL: ${RC_GPU_MAX_UTIL:-10}
       # The mini's /api/admin/library, so shows on /admin channels go first (optional).
       RC_PRIORITY_URL: ${RC_PRIORITY_URL:-}
       RC_WORKER_INTERVAL: ${RC_WORKER_INTERVAL:-21600}
