@@ -36,7 +36,7 @@ from retro_cable.db import connect, migrate
 from retro_cable.ingest import manifest
 from retro_cable.ingest.acquire import acquire, release
 from retro_cable.ingest.assemble import AssembleStats, assemble
-from retro_cable.ingest.gpu import choose_encoder, comfy_busy
+from retro_cable.ingest.gpu import MAX_UTIL, choose_encoder, comfy_busy
 from retro_cable.ingest.http import Request, json_request
 from retro_cable.ingest.normalize import (
     ENCODERS,
@@ -108,6 +108,10 @@ def _parser() -> argparse.ArgumentParser:
                       help="auto: NVENC while the GPU is idle, else x264")  # fmt: skip
     norm.add_argument("--gpu-queue-url", default=os.environ.get("RC_GPU_QUEUE_URL", ""),
                       help="ComfyUI or its gpu-arbiter, for queued jobs")  # fmt: skip
+    norm.add_argument("--gpu-max-util", type=int,
+                      default=os.environ.get("RC_GPU_MAX_UTIL", str(MAX_UTIL)),
+                      help="auto: the highest nvidia-smi utilization %% that is still idle "
+                           "(Windows reads 11-16%% at idle)")  # fmt: skip
     norm.add_argument("--codec", choices=["h264", "hevc"],
                       default=os.environ.get("RC_CODEC", "h264"),
                       help="hevc: about 40%% smaller, for Safari/tvOS/Chrome (rig)")  # fmt: skip
@@ -425,7 +429,7 @@ def _normalize(
     media = _media_dir(args)
     queue_url = args.gpu_queue_url
     encoder = (
-        choose_encoder(queue_busy=lambda: comfy_busy(queue_url))
+        choose_encoder(queue_busy=lambda: comfy_busy(queue_url), max_util=args.gpu_max_util)
         if args.encoder == "auto"
         else ENCODERS[args.encoder]
     )

@@ -74,3 +74,10 @@ def test_run_nvidia_smi_failure_is_none(monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setattr(subprocess, "run", fail)
     assert gpu.read_nvidia_smi() is None
+
+
+def test_the_idle_bar_can_be_raised_for_windows_idle_readings() -> None:
+    windows_idle = smi("13, 1401, 24564", "16, 1401, 24564", "11, 1401, 24564")
+    assert choose_encoder(read=windows_idle, pause=lambda: None)() == "x264"
+    raised = choose_encoder(read=windows_idle, pause=lambda: None, max_util=20)
+    assert raised() == "nvenc"
