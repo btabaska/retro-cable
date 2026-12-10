@@ -6,7 +6,8 @@
              each may be given more than once: the rig adds the LiveTV downloads)
   acquire    add carried titles with no files to sonarr-livetv and radarr-livetv
              (RC_SONARR_LIVETV_URL/_KEY, RC_RADARR_LIVETV_URL/_KEY); see ingest/acquire.py
-             (RC_ACQUIRE_SEARCH=off: add, but search nothing while the seedbox is full)
+             (RC_ACQUIRE_SEARCH=off: add, but search nothing while the seedbox is full;
+             RC_SEARCH_SEASONS, RC_SEARCH_MOVIES: how many missing ones a pass searches)
   normalize  encode playable MP4s into the media root (RC_MEDIA_DIR); see ingest/normalize.py
              (RC_DELETE_SOURCES_UNDER: delete originals there once their encode is whole)
   assemble   join the episodes of TV movies TheTVDB files as episodes (overrides.yaml
@@ -34,7 +35,7 @@ from retro_cable.catalog import Catalog, CatalogError, load_catalog
 from retro_cable.catalog.overlay import apply_overlay
 from retro_cable.db import connect, migrate
 from retro_cable.ingest import manifest
-from retro_cable.ingest.acquire import acquire, release
+from retro_cable.ingest.acquire import MOVIES_A_PASS, SEASONS_A_PASS, acquire, release
 from retro_cable.ingest.assemble import AssembleStats, assemble
 from retro_cable.ingest.gpu import MAX_UTIL, choose_encoder, comfy_busy
 from retro_cable.ingest.http import Request, json_request
@@ -321,12 +322,20 @@ def _mini_items(args: argparse.Namespace) -> list[dict[str, object]]:
     return [i for i in found if isinstance(i, dict)]
 
 
+def _count(name: str, default: int) -> int:
+    value = os.environ.get(name, "").strip()
+    return int(value) if value.isdigit() else default
+
+
 def _acquire(db: sqlite3.Connection, catalog: Catalog, args: argparse.Namespace) -> int:
     # The mini's /admin channels count as carried. RC_ACQUIRE_SEARCH=off: the seedbox is full.
+    # RC_SEARCH_SEASONS / RC_SEARCH_MOVIES: how many missing ones a pass searches again.
     search = os.environ.get("RC_ACQUIRE_SEARCH", "").strip().lower() != "off"
     report = acquire(db, catalog, sonarr=_arr("SONARR"), radarr=_arr("RADARR"),
                      dry_run=args.dry_run, extra=_mini_items(args),
-                     now=datetime.now(UTC), livetv_tv=args.livetv_tv, search=search)  # fmt: skip
+                     now=datetime.now(UTC), livetv_tv=args.livetv_tv, search=search,
+                     seasons=_count("RC_SEARCH_SEASONS", SEASONS_A_PASS),
+                     movies=_count("RC_SEARCH_MOVIES", MOVIES_A_PASS))  # fmt: skip
     print(json.dumps(asdict(report), indent=2))
     return 0 if report.ok else 1
 

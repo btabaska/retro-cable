@@ -52,6 +52,8 @@ class FakeArr:
         self.history = dict(history or {})  # download id -> the paths imported from it
         self.deleted: list[tuple[str, dict[str, str]]] = []
         self.health: list[dict[str, Any]] = []
+        self.missing: list[dict[str, Any]] = []  # wanted/missing episode records
+        self.grabbed: list[dict[str, Any]] = []  # history/since grabs: date, seriesId/movieId
 
     def __call__(
         self, method: str, path: str, params: Mapping[str, str] | None = None, body: Any = None
@@ -88,6 +90,14 @@ class FakeArr:
             page, size = int(q.get("page", "1")), int(q.get("pageSize", "10"))
             return {"totalRecords": len(self.queue),
                     "records": self.queue[(page - 1) * size : page * size]}  # fmt: skip
+        if path == "/api/v3/wanted/missing":
+            assert q.get("monitored") == "true"
+            page, size = int(q.get("page", "1")), int(q.get("pageSize", "10"))
+            return {"totalRecords": len(self.missing),
+                    "records": self.missing[(page - 1) * size : page * size]}  # fmt: skip
+        if path == "/api/v3/history/since":
+            assert q.get("eventType") == "1", "grabs only"
+            return [g for g in self.grabbed if g["date"] >= q["date"]]
         if path == "/api/v3/history":
             assert q.get("eventType") == "3", "imports only"
             imported = self.history.get(q["downloadId"], [])
@@ -921,35 +931,153 @@ def test_a_remake_with_the_same_title_is_told_apart_by_year(
     assert not any(path == "/api/v3/episode" for path in alone.gets)
 
 
-# --- searching again for missing movies (Nov 9 2026) -------------------------------------
+# --- searching missing titles a batch at a time, in rotation (Dec 10 2026) ---------------
 
 
-def test_missing_movies_are_searched_again_once_a_day(
+def ep(ident: int, series_id: int, season: int) -> dict[str, Any]:
+    return {"id": ident, "seriesId": series_id, "seasonNumber": season, "episodeNumber": ident,
+            "monitored": True, "hasFile": False}  # fmt: skip
+
+
+def wanted_movie(ident: int, title: str, **kw: Any) -> dict[str, Any]:
+    return {"id": ident, "title": title, "year": 1999, "tmdbId": 9000 + ident,
+            "monitored": True, "hasFile": False, "isAvailable": True} | kw  # fmt: skip
+
+
+def backlog() -> FakeArr:
+    """sonarr-livetv with five missing seasons: NOVA 1-2 (series 1), Looney Tunes 1 (2),
+    Garfield and Friends 1-2 (3)."""
+    sonarr = FakeArr("series", lookups=SONARR_LOOKUPS, existing=[
+        {"id": 1, "title": "NOVA", "tvdbId": 1}, {"id": 2, "title": "Looney Tunes", "tvdbId": 2},
+        {"id": 3, "title": "Garfield and Friends", "tvdbId": 3}])  # fmt: skip
+    sonarr.missing = [ep(10, 1, 1), ep(11, 1, 1), ep(12, 1, 2), ep(20, 2, 1), ep(30, 3, 1),
+                      ep(31, 3, 2)]  # fmt: skip
+    return sonarr
+
+
+def seasons_searched(sonarr: FakeArr) -> list[tuple[int, int]]:
+    return [(c["seriesId"], c["seasonNumber"]) for c in sonarr.commands
+            if c["name"] == "SeasonSearch"]  # fmt: skip
+
+
+def _search(
+    db: sqlite3.Connection, catalog: Any, now: Any, sonarr: FakeArr | None = None,
+    radarr: FakeArr | None = None, **kw: Any,
+) -> dict[str, Any]:  # fmt: skip
+    kw.setdefault("dry_run", False)
+    out: dict[str, Any] = asdict(acquire(db, catalog, sonarr=sonarr, radarr=radarr, now=now, **kw))
+    return out
+
+
+def test_missing_seasons_are_searched_a_few_at_a_time(
     library: sqlite3.Connection, make_catalog: MakeCatalog
 ) -> None:
-    """Radarr searches a movie when it is added and never again; its RSS feed only sees new
-    posts. So acquire asks radarr-livetv to search its missing movies again, at most daily."""
+    """Dec 10 2026: one MissingEpisodeSearch a day sent ~800 queries to every indexer, and
+    "IPTorrents (Live TV)" stopped at its 200 a day after the same first 10-30 shows every day
+    (Looney Tunes and NOVA alone took ~140). About 70 of 105 shows never reached it. Now each
+    pass searches only a few seasons (`seasons`), so a pass fits the budget, and the next pass
+    takes the next ones: every season gets its turn."""
     from datetime import UTC, datetime, timedelta
 
     catalog = load_catalog(make_catalog())
-    first = datetime(2026, 11, 9, 5, 0, tzinfo=UTC)
+    first = datetime(2026, 12, 10, 16, 0, tzinfo=UTC)
+    sonarr = backlog()
+    out = _search(library, catalog, first, sonarr, seasons=2)
+    assert seasons_searched(sonarr) == [(1, 1), (1, 2)]
+    assert "MissingEpisodeSearch" not in [c["name"] for c in sonarr.commands]
+    assert out["shows"]["searched_missing"] is True
+    assert out["shows"]["searched"] == ["NOVA S1", "NOVA S2"]
 
-    def run(now: datetime, **kw: Any) -> tuple[FakeArr, dict[str, Any]]:
-        radarr = FakeArr("movie", lookups=RADARR_LOOKUPS)
-        report = acquire(library, catalog, sonarr=None, radarr=radarr, now=now, **kw)
-        out: dict[str, Any] = asdict(report)
-        return radarr, out
+    sonarr = backlog()
+    _search(library, catalog, first + timedelta(hours=6), sonarr, seasons=2)
+    assert seasons_searched(sonarr) == [(2, 1), (3, 1)], "the next ones, never the same"
+    sonarr = backlog()
+    _search(library, catalog, first + timedelta(hours=12), sonarr, seasons=2)
+    assert seasons_searched(sonarr) == [(3, 2), (1, 1)], "then round again from the oldest"
 
-    radarr, out = run(first, dry_run=False)
-    assert {"name": "MissingMoviesSearch", "filterKey": "monitored",
-            "filterValue": "true"} in radarr.commands  # fmt: skip
-    assert out["movies"]["searched_missing"] is True
-    radarr, out = run(first + timedelta(hours=6), dry_run=False)
-    assert radarr.commands == [] and out["movies"]["searched_missing"] is False
-    radarr, _ = run(first + timedelta(days=1, minutes=1), dry_run=True)
-    assert radarr.commands == [], "a dry run searches nothing"
-    radarr, _ = run(first + timedelta(days=1, minutes=1), dry_run=False)
-    assert [c["name"] for c in radarr.commands] == ["MissingMoviesSearch"]
+
+def test_a_season_that_found_nothing_goes_to_the_back(
+    library: sqlite3.Connection, make_catalog: MakeCatalog
+) -> None:
+    """A season whose search grabbed nothing waits behind every season not yet searched and
+    every one whose last search grabbed something, so the budget isn't spent on the same
+    seasons each day. One that grabbed something but is still missing episodes comes next."""
+    from datetime import UTC, datetime, timedelta
+
+    catalog = load_catalog(make_catalog())
+    first = datetime(2026, 12, 10, 16, 0, tzinfo=UTC)
+    _search(library, catalog, first, backlog(), seasons=3)  # NOVA S1, S2, Looney Tunes S1
+    sonarr = backlog()
+    sonarr.grabbed = [{"date": "2026-12-10T17:00:00Z", "seriesId": 1, "episodeId": 12,
+                       "episode": {"seasonNumber": 2}}]  # fmt: skip
+    out = _search(library, catalog, first + timedelta(hours=6), sonarr, seasons=4)
+    assert seasons_searched(sonarr) == [(3, 1), (3, 2), (1, 2), (1, 1)]
+    assert out["shows"]["searched"] == ["Garfield and Friends S1", "Garfield and Friends S2",
+                                        "NOVA S2", "NOVA S1 (1 empty)"]  # fmt: skip
+
+
+def test_a_restart_soon_after_a_pass_searches_nothing(
+    library: sqlite3.Connection, make_catalog: MakeCatalog
+) -> None:
+    """A rig restart runs a pass at once (Dec 6: the startup search spent the whole day's
+    IPTorrents budget in 12 minutes). Batches are at least five hours apart."""
+    from datetime import UTC, datetime, timedelta
+
+    catalog = load_catalog(make_catalog())
+    first = datetime(2026, 12, 10, 16, 0, tzinfo=UTC)
+    _search(library, catalog, first, backlog(), seasons=2)
+    sonarr = backlog()
+    out = _search(library, catalog, first + timedelta(hours=4, minutes=59), sonarr, seasons=2)
+    assert seasons_searched(sonarr) == [] and out["shows"]["searched_missing"] is False
+    sonarr = backlog()
+    _search(library, catalog, first + timedelta(hours=5), sonarr, seasons=2)
+    assert seasons_searched(sonarr) == [(2, 1), (3, 1)]
+
+
+def test_seasons_being_downloaded_and_dry_runs_are_not_searched(
+    library: sqlite3.Connection, make_catalog: MakeCatalog
+) -> None:
+    from datetime import UTC, datetime
+
+    catalog = load_catalog(make_catalog())
+    now = datetime(2026, 12, 10, 16, 0, tzinfo=UTC)
+    sonarr = backlog()
+    _search(library, catalog, now, sonarr, seasons=2, dry_run=True)
+    assert sonarr.commands == [], "a dry run searches nothing"
+    sonarr = backlog()
+    sonarr.queue = [{"id": 5, "seriesId": 1, "episodeId": e, "downloadId": "D", "status":
+                     "downloading", "episode": {"seasonNumber": 1}} for e in (10, 11)]  # fmt: skip
+    _search(library, catalog, now, sonarr, seasons=2)
+    assert seasons_searched(sonarr) == [(1, 2), (2, 1)], "NOVA S1 is all in the queue"
+
+
+def test_missing_movies_rotate_the_same_way(
+    library: sqlite3.Connection, make_catalog: MakeCatalog
+) -> None:
+    """Radarr's MissingMoviesSearch searched all 38 missing movies every day (~76 of the 200
+    IPTorrents queries) and found none. Movies take turns like seasons do (`movies` a pass),
+    in one MoviesSearch. Movies with a file, unmonitored or not yet out aren't searched."""
+    from datetime import UTC, datetime, timedelta
+
+    catalog = load_catalog(make_catalog())
+    first = datetime(2026, 12, 10, 16, 0, tzinfo=UTC)
+
+    def radarr() -> FakeArr:
+        arr = FakeArr("movie", lookups=RADARR_LOOKUPS)
+        arr.existing = [wanted_movie(1, "Bejewelled"), wanted_movie(2, "Far From Home"),
+                        wanted_movie(3, "Back Home"), wanted_movie(4, "Had", hasFile=True),
+                        wanted_movie(5, "Off", monitored=False),
+                        wanted_movie(6, "Soon", isAvailable=False)]  # fmt: skip
+        return arr
+
+    arr = radarr()
+    out = _search(library, catalog, first, radarr=arr, movies=2)
+    assert arr.commands == [{"name": "MoviesSearch", "movieIds": [1, 2]}]
+    assert out["movies"]["searched"] == ["Bejewelled", "Far From Home"]
+    arr = radarr()
+    arr.grabbed = [{"date": "2026-12-10T18:00:00Z", "movieId": 2}]
+    _search(library, catalog, first + timedelta(hours=6), radarr=arr, movies=2)
+    assert arr.commands == [{"name": "MoviesSearch", "movieIds": [3, 2]}]
 
 
 def test_no_search_while_every_indexer_is_down(
@@ -961,52 +1089,18 @@ def test_no_search_while_every_indexer_is_down(
 
     catalog = load_catalog(make_catalog())
     radarr = FakeArr("movie", lookups=RADARR_LOOKUPS)
+    radarr.existing = [wanted_movie(1, "Bejewelled")]
     radarr.health = [{"type": "error", "source": "IndexerStatusCheck",
                       "message": "All indexers are unavailable due to failures"}]  # fmt: skip
     now = datetime(2026, 11, 9, 6, 0, tzinfo=UTC)
-    out = asdict(acquire(library, catalog, sonarr=None, radarr=radarr, dry_run=False, now=now))
+    out = _search(library, catalog, now, radarr=radarr)
     assert out["movies"]["searched_missing"] is False and radarr.commands == []
     radarr.health = [{"message": "Indexers unavailable due to failures: Bitmagnet, IPT"}]
-    out = asdict(acquire(library, catalog, sonarr=None, radarr=radarr, dry_run=False, now=now))
+    out = _search(library, catalog, now, radarr=radarr)
     assert out["movies"]["searched_missing"] is False, "every search indexer is named"
     radarr.health = [{"message": "Indexers unavailable due to failures: IPT"}]
-    out = asdict(acquire(library, catalog, sonarr=None, radarr=radarr, dry_run=False, now=now))
+    out = _search(library, catalog, now, radarr=radarr)
     assert out["movies"]["searched_missing"] is True, "Bitmagnet still searches"
-
-
-# --- searching again for missing episodes (Nov 11 2026) ------------------------------------
-
-
-def test_missing_episodes_are_searched_again_once_a_day(
-    library: sqlite3.Connection, make_catalog: MakeCatalog
-) -> None:
-    """Sonarr, like Radarr, searches a series when it is added and never again. On Nov 11,
-    112 of 145 series in sonarr-livetv had never had a file: 42 never searched, 63 searched
-    once on Nov 9 while every indexer was failing. So acquire asks sonarr-livetv to search
-    its missing monitored episodes again, at most daily, on its own clock."""
-    from datetime import UTC, datetime, timedelta
-
-    catalog = load_catalog(make_catalog())
-    first = datetime(2026, 11, 11, 2, 0, tzinfo=UTC)
-
-    def run(now: datetime, **kw: Any) -> tuple[FakeArr, FakeArr, dict[str, Any]]:
-        sonarr = FakeArr("series", lookups=SONARR_LOOKUPS)
-        radarr = FakeArr("movie", lookups=RADARR_LOOKUPS)
-        report = acquire(library, catalog, sonarr=sonarr, radarr=radarr, now=now, **kw)
-        out: dict[str, Any] = asdict(report)
-        return sonarr, radarr, out
-
-    sonarr, radarr, out = run(first, dry_run=False)
-    assert {"name": "MissingEpisodeSearch", "monitored": True} in sonarr.commands
-    assert out["shows"]["searched_missing"] is True
-    assert [c["name"] for c in radarr.commands] == ["MissingMoviesSearch"]
-    sonarr, _, out = run(first + timedelta(hours=6), dry_run=False)
-    assert "MissingEpisodeSearch" not in [c["name"] for c in sonarr.commands]
-    assert out["shows"]["searched_missing"] is False
-    sonarr, _, _ = run(first + timedelta(days=1, minutes=1), dry_run=True)
-    assert sonarr.commands == [], "a dry run searches nothing"
-    sonarr, _, _ = run(first + timedelta(days=1, minutes=1), dry_run=False)
-    assert "MissingEpisodeSearch" in [c["name"] for c in sonarr.commands]
 
 
 def test_no_episode_search_while_every_search_indexer_is_down(
@@ -1017,15 +1111,14 @@ def test_no_episode_search_while_every_search_indexer_is_down(
     from datetime import UTC, datetime
 
     catalog = load_catalog(make_catalog())
-    sonarr = FakeArr("series", lookups=SONARR_LOOKUPS)
+    sonarr = backlog()
     sonarr.health = [{"message": "All search-capable indexers are temporarily unavailable"
                                  " due to recent indexer errors"}]  # fmt: skip
     now = datetime(2026, 11, 11, 2, 0, tzinfo=UTC)
-    out = asdict(acquire(library, catalog, sonarr=sonarr, radarr=None, dry_run=False, now=now))
-    assert out["shows"]["searched_missing"] is False
-    assert "MissingEpisodeSearch" not in [c["name"] for c in sonarr.commands]
+    out = _search(library, catalog, now, sonarr)
+    assert out["shows"]["searched_missing"] is False and seasons_searched(sonarr) == []
     sonarr.health = []
-    out = asdict(acquire(library, catalog, sonarr=sonarr, radarr=None, dry_run=False, now=now))
+    out = _search(library, catalog, now, sonarr)
     assert out["shows"]["searched_missing"] is True
 
 
@@ -1055,9 +1148,10 @@ def test_with_search_off_titles_are_added_but_nothing_is_searched(
     assert out["shows"]["searched_missing"] is False and out["movies"]["searched_missing"] is False
 
     radarr = FakeArr("movie", lookups=RADARR_LOOKUPS)
+    radarr.existing = [wanted_movie(1, "Bejewelled")]
     out = asdict(acquire(library, catalog, sonarr=None, radarr=radarr, dry_run=False, now=now))
     assert out["searching"] is True
-    assert [c["name"] for c in radarr.commands] == ["MissingMoviesSearch"]
+    assert [c["name"] for c in radarr.commands] == ["MoviesSearch"]
 
 
 def test_with_search_off_seasons_are_monitored_but_not_searched(
@@ -1085,6 +1179,33 @@ def test_acquire_cli_reads_rc_acquire_search(
     monkeypatch.setenv("RC_ACQUIRE_SEARCH", value)
     cli.main(["acquire", "--db", str(tmp_path / "rig.db"), "--catalog", str(make_catalog())])
     assert json.loads(capsys.readouterr().out)["searching"] is searching
+
+
+@pytest.mark.parametrize(("seasons", "movies", "want"),
+                         [("7", "0", (7, 0)), ("", "", (10, 3)), ("x", "-1", (10, 3))])  # fmt: skip
+def test_acquire_cli_reads_how_many_a_pass_searches(
+    tmp_path: Path,
+    make_catalog: MakeCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    seasons: str,
+    movies: str,
+    want: tuple[int, int],
+) -> None:
+    seen: dict[str, Any] = {}
+    real = acquire
+
+    def spy(*args: Any, **kw: Any) -> Any:
+        seen.update(kw)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(cli, "acquire", spy)
+    for name in ("SONARR", "RADARR"):
+        monkeypatch.delenv(f"RC_{name}_LIVETV_URL", raising=False)
+    monkeypatch.delenv("RC_PRIORITY_URL", raising=False)
+    monkeypatch.setenv("RC_SEARCH_SEASONS", seasons)
+    monkeypatch.setenv("RC_SEARCH_MOVIES", movies)
+    cli.main(["acquire", "--db", str(tmp_path / "rig.db"), "--catalog", str(make_catalog())])
+    assert (seen["seasons"], seen["movies"]) == want
 
 
 # --- releasing finished downloads whose imports are encoded (Nov 11 2026) -----------------
