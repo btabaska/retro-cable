@@ -43,9 +43,10 @@ Rules:
   (importPending), and Sonarr imports a deleted episode again from the seeding torrent. The
   torrent stays in Deluge, relabelled sonarr-livetv-imported for the reaper, and nothing is
   searched for again (see release_imported).
-- radarr-livetv and sonarr-livetv are asked to search their missing movies and episodes
-  again about daily: they search a title only when it is added, and their RSS sync sees
-  only new posts.
+- radarr-livetv and sonarr-livetv are asked to search their missing movies and seasons
+  again, a few each pass (they search a title only when it is added, and their RSS sync sees
+  only new posts), in rotation: a season or movie whose last search grabbed nothing waits
+  behind the rest, so IPTorrents' 200 queries a day reach every one (see search_missing).
 - With search off (RC_ACQUIRE_SEARCH=off, Nov 12 2026: the seedbox was at its quota with
   its private-tracker downloads held) titles are still added, but nothing is searched.
 - `dry_run` only reads (GET); nothing is added, changed, cancelled or searched.
@@ -53,6 +54,7 @@ Rules:
 The API keys travel in a header (ingest/http.py) and never appear in output or a repr.
 """
 
+import json
 import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
@@ -243,6 +245,9 @@ class InstanceReport:
     # unmonitor_encoded): id, title and how many.
     unmonitored: list[dict[str, Any]] = field(default_factory=list)
     searched_missing: bool = False  # asked to search its missing movies or episodes again
+    # What this pass searched (see search_missing): "NOVA S3", "Bejewelled", with "(N empty)"
+    # for one whose last N searches grabbed nothing.
+    searched: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -886,7 +891,13 @@ def release(request: Request | None, livetv_tv: Path, dry_run: bool) -> Instance
     return report
 
 
-SEARCH_EVERY = timedelta(hours=23)  # about daily, with the worker's 6-hour passes
+# A batch a pass (the worker's passes are 6 hours apart). A restart runs a pass at once: one
+# soon after the last batch searches nothing (Dec 6 2026: the startup search spent the whole
+# day's IPTorrents budget in 12 minutes).
+SEARCH_GAP = timedelta(hours=5)
+# About 2.5 queries a season, 2 a movie: 4 passes x (10 seasons + 3 movies) is ~125 of the
+# 200 IPTorrents (Live TV) queries a day, which leaves the RSS syncs ~50 (Dec 10 2026).
+SEASONS_A_PASS, MOVIES_A_PASS = 10, 3
 _NO_INDEXERS = re.compile(
     r"^(All (search-capable )?indexers are (temporarily )?unavailable|No indexers available)",
     re.I,
@@ -897,35 +908,116 @@ _FAILING = re.compile(r"^Indexers unavailable due to failures(?: for more than \
 @dataclass(frozen=True)
 class _Search:
     root: str
-    command: dict[str, Any]
     source: str  # import_runs source: when it last searched
 
 
 _SEARCH = {
-    RADARR: _Search(
-        RADARR_ROOT,
-        {"name": "MissingMoviesSearch", "filterKey": "monitored", "filterValue": "true"},
-        "acquire-search-movies",
-    ),
-    SONARR: _Search(
-        SONARR_ROOT, {"name": "MissingEpisodeSearch", "monitored": True}, "acquire-search-episodes"
-    ),
+    RADARR: _Search(RADARR_ROOT, "acquire-search-movies"),
+    SONARR: _Search(SONARR_ROOT, "acquire-search-episodes"),
 }
 
 
+def _missing_seasons(request: Request) -> dict[str, str]:
+    """sonarr-livetv's seasons with missing monitored episodes, not all of them in the queue
+    (Sonarr's own missing search skips those too): "<seriesId>:<season>" -> "Title Sn"."""
+    listed = request("GET", "/api/v3/series", None, None) or []
+    titles = {int(r["id"]): str(r.get("title")) for r in listed}
+    queued = {int(r["episodeId"]) for r in _queue(request) if r.get("episodeId")}
+    open_: dict[tuple[int, int], bool] = {}
+    page = 1
+    while True:
+        params = {"page": str(page), "pageSize": "1000", "monitored": "true"}
+        got = request("GET", "/api/v3/wanted/missing", params, None) or {}
+        batch = got.get("records") or []
+        for e in batch:
+            key = (int(e["seriesId"]), int(e["seasonNumber"]))
+            open_[key] = open_.get(key, False) or int(e["id"]) not in queued
+        if not batch or page * 1000 >= int(got.get("totalRecords") or 0):
+            break
+        page += 1
+    return {f"{s}:{n}": f"{titles.get(s, s)} S{n}" for (s, n), o in sorted(open_.items()) if o}
+
+
+def _missing_movies(request: Request) -> dict[str, str]:
+    """radarr-livetv's monitored movies with no file that are out: "<movieId>" -> title."""
+    movies = request("GET", "/api/v3/movie", None, None) or []
+    return {
+        str(m["id"]): str(m.get("title"))
+        for m in sorted(movies, key=lambda m: int(m["id"]))
+        if m.get("monitored") and not m.get("hasFile") and m.get("isAvailable", True)
+    }
+
+
+def _when(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+# The rotation: item ("<seriesId>:<season>" or "<movieId>") -> [misses, searched_at, scored].
+# `misses` counts its searches in a row that grabbed nothing; `scored` is False until the next
+# batch checks the instance's history for a grab since `searched_at`. Each batch's import_runs
+# row keeps it in its stats, so the last row is the current state (no table of its own: the
+# stacked branches number their migrations differently).
+Rotation = dict[str, list[Any]]
+
+
+def _rotation(db: sqlite3.Connection, source: str) -> Rotation:
+    row = db.execute(
+        "SELECT stats FROM import_runs WHERE source = ? ORDER BY id DESC LIMIT 1", (source,)
+    ).fetchone()
+    try:
+        found = json.loads(row[0]).get("rotation") if row is not None else None
+    except (ValueError, AttributeError):
+        found = None
+    return {str(k): list(v) for k, v in found.items()} if isinstance(found, dict) else {}
+
+
+def _score(request: Request, instance: str, rotation: Rotation) -> None:
+    """Mark the last batch's searches: a grab of that season or movie since it was searched
+    zeroes its misses; none adds one."""
+    pending = {item: _when(v[1]) for item, v in rotation.items() if not v[2]}
+    if not pending:
+        return
+    params = {"date": min(pending.values()).strftime("%Y-%m-%dT%H:%M:%SZ"), "eventType": "1",
+              "includeEpisode": "true"}  # fmt: skip
+    grabs: list[tuple[str, datetime]] = []
+    for r in request("GET", "/api/v3/history/since", params, None) or []:
+        if instance == SONARR:
+            season = (r.get("episode") or {}).get("seasonNumber")
+            item = f"{r.get('seriesId')}:{season if season is not None else '*'}"
+        else:
+            item = str(r.get("movieId"))
+        grabs.append((item, _when(str(r["date"]))))
+    for item, at in pending.items():
+        whole = item.split(":")[0] + ":*"  # a grab Sonarr gave no season
+        hit = any(g in (item, whole) and when >= at for g, when in grabs)
+        rotation[item][0] = 0 if hit else rotation[item][0] + 1
+        rotation[item][2] = True
+
+
 def search_missing(
-    db: sqlite3.Connection, request: Request, report: InstanceReport, now: datetime
+    db: sqlite3.Connection, request: Request, report: InstanceReport, now: datetime, size: int
 ) -> None:
-    """Ask the instance to search all its missing monitored movies or episodes again, at
-    most daily. Radarr and Sonarr search a title once, when it is added, and their RSS sync
-    only sees new posts, so a release that was missing then (or had no seeders, or came
-    while every indexer was failing) is otherwise never found."""
+    """Ask the instance to search `size` of its missing seasons (sonarr-livetv) or movies
+    (radarr-livetv) again, a batch at most every SEARCH_GAP. Radarr and Sonarr search a title
+    once, when it is added, and their RSS sync only sees new posts, so a release that was
+    missing then (or had no seeders, or came while every indexer was failing) is otherwise
+    never found.
+
+    It takes turns. Until Dec 10 2026 this was one MissingEpisodeSearch a day: ~800 queries to
+    every indexer, and "IPTorrents (Live TV)", the one that finds things, stopped at its 200 a
+    day after the same first 10-30 shows (Looney Tunes and NOVA alone took ~140); about 70 of
+    105 shows never reached it. Now the seasons and movies never searched go first, then those
+    whose last search grabbed something, then the rest by how many searches in a row grabbed
+    nothing and how long ago: one that keeps finding nothing goes to the back."""
     search = _SEARCH[report.instance]
+    if size <= 0:
+        return
     last = db.execute(
         "SELECT MAX(started_at) FROM import_runs WHERE source = ?", (search.source,)
     ).fetchone()[0]
-    if last is not None and now - datetime.fromisoformat(last) < SEARCH_EVERY:
+    if last is not None and now - datetime.fromisoformat(last) < SEARCH_GAP:
         return
+    rotation = _rotation(db, search.source)
     try:
         roots = [str(r.get("path", "")).rstrip("/") or "/"
                  for r in request("GET", "/api/v3/rootfolder", None, None) or []]  # fmt: skip
@@ -946,17 +1038,39 @@ def search_missing(
             searching = {str(i.get("name")) for i in indexers if i.get("enableAutomaticSearch")}
             if searching <= down:
                 return
-        request("POST", "/api/v3/command", None, search.command)
+        _score(request, report.instance, rotation)
+        missing = (_missing_seasons if report.instance == SONARR else _missing_movies)(request)
+        order = sorted(missing, key=lambda i: (*rotation.get(i, [0, ""])[:2],
+                                               [int(n) for n in i.split(":")]))  # fmt: skip
+        picked = order[:size]
+        if not picked:
+            return
+        if report.instance == SONARR:
+            for item in picked:
+                series, season = map(int, item.split(":"))
+                command = {"name": "SeasonSearch", "seriesId": series, "seasonNumber": season}
+                request("POST", "/api/v3/command", None, command)
+        else:
+            request("POST", "/api/v3/command", None,
+                    {"name": "MoviesSearch", "movieIds": [int(i) for i in picked]})  # fmt: skip
     except _ERRORS as err:
         report.failed.append({"id": "missing", "title": "", "reason": f"search: {err}"})
         return
     stamp = now.isoformat()
+    labels = []
+    for item in picked:
+        misses = rotation.get(item, [0])[0]
+        labels.append(missing[item] + (f" ({misses} empty)" if misses else ""))
+        rotation[item] = [misses, stamp, False]
+    # Found since, or no longer wanted: if it is missing again it starts afresh.
+    kept = {item: v for item, v in rotation.items() if item in missing}
     db.execute(
-        "INSERT INTO import_runs (source, started_at, finished_at, stats) VALUES (?, ?, ?, '{}')",
-        (search.source, stamp, stamp),
+        "INSERT INTO import_runs (source, started_at, finished_at, stats) VALUES (?, ?, ?, ?)",
+        (search.source, stamp, stamp, json.dumps({"searched": labels, "rotation": kept})),
     )
     db.commit()
     report.searched_missing = True
+    report.searched = labels
 
 
 def acquire(
@@ -970,12 +1084,15 @@ def acquire(
     now: datetime | None = None,
     livetv_tv: Path | None = None,
     search: bool = True,
+    seasons: int = SEASONS_A_PASS,
+    movies: int = MOVIES_A_PASS,
 ) -> AcquireReport:
     """Add every carried title with no files to sonarr-livetv or radarr-livetv (see the
     module docstring). An instance that is None is unset (RC_*_LIVETV_URL and _KEY).
     `livetv_tv` is where sonarr-livetv's /tv is mounted; without it no download is released.
     With `search` off (RC_ACQUIRE_SEARCH=off: the seedbox is full) titles are added and seasons
-    monitored, but nothing is searched, so nothing new is grabbed."""
+    monitored, but nothing is searched, so nothing new is grabbed. `seasons` and `movies` are
+    how many missing ones a pass searches again (see search_missing)."""
     found, with_files, excluded = wanted(db, catalog, extra)
     report = AcquireReport(dry_run, with_files, excluded, InstanceReport(SONARR),
                            InstanceReport(RADARR), search)  # fmt: skip
@@ -989,7 +1106,8 @@ def acquire(
         unmonitor_encoded(db, sonarr, rules, report.shows, dry_run)
     if sonarr is not None and report.shows.error is None and livetv_tv is not None:
         release_imported(sonarr, livetv_tv, report.shows, dry_run)
-    for request, instance in ((sonarr, report.shows), (radarr, report.movies)):
+    for request, instance, size in ((sonarr, report.shows, seasons),
+                                    (radarr, report.movies, movies)):  # fmt: skip
         if (
             request is not None
             and instance.error is None
@@ -997,5 +1115,5 @@ def acquire(
             and not dry_run
             and search
         ):
-            search_missing(db, request, instance, now)
+            search_missing(db, request, instance, now, size)
     return report
