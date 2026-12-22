@@ -40,6 +40,8 @@ EXTRA = re.compile(
 )
 
 _SXE = re.compile(r"(?<![A-Za-z0-9])[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})(?:-?[Ee]\d{1,3})*")
+# The ` - Title` after `S01E21` in Sonarr's naming, up to the first release tag
+_SONARR_TITLE = re.compile(r" - [^\[]*?(?=\s*\[|$)")
 _NXM = re.compile(r"(?<![0-9A-Za-z])(\d{1,2})x(\d{2,3})(?![0-9])")
 _SEASON_DIR = re.compile(r"^(?:season|series)[ ._-]*(\d{1,4})(.*)$", re.I)
 _LEADING_SE = re.compile(r"^(\d{1,2})(\d{2})(?=[ ._-])")
@@ -114,10 +116,19 @@ def _clean_title(rest: str) -> str:
     return rest.strip(" ._-\u2013\u2014")  # en and em dashes too
 
 
+def _is_extra(stem: str) -> bool:
+    """A sample, trailer or extra by its name. An episode title can say `Extra Pickles` or
+    `Movie Trailer` (Rugrats, South Park), so Sonarr's ` - Title` after `S01E21` doesn't count."""
+    code = _SXE.search(stem)
+    if code and (title := _SONARR_TITLE.match(stem, code.end())):
+        stem = stem[: code.end()] + stem[title.end() :]
+    return EXTRA.search(stem) is not None
+
+
 def parse_episode(folder: str, name: str) -> tuple[int, int, str] | None:
     """(season, episode, title) from a file name and its folder, or None if it has no number."""
     stem = Path(name).stem
-    if EXTRA.search(stem):
+    if _is_extra(stem):
         return None
     tokens = [m for m in (_SXE.search(stem), _NXM.search(stem), _WORDS.search(stem)) if m]
     if tokens:
