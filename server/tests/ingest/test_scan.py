@@ -54,6 +54,20 @@ from tests.conftest import CARRIAGE, OVERRIDES, MakeCatalog
         ("Season 3", "Episode 4.mkv", None),  # no number we can trust
         ("Specials", "Show - S00E01 - Pilot Promo.mkv", (0, 1, "Pilot Promo")),
         ("Season 1", "1920x1080 sample.mkv", None),
+        # A Sonarr episode title may say Extra, Sample or Trailer: it is still an episode
+        ("Season 01", "Cardcaptor Sakura (1998) - S01E21 - Sakuras Extra Long Marathon "
+         "[Bluray-1080p][Opus 2.0][AV1]-MiniMTBB.mkv", (1, 21, "Sakuras Extra Long Marathon")),
+        ("Season 02", "Rugrats (2021) - S02E11 - Extra Pickles [WEBRip-1080p][EAC3 2.0][x265]-edge2020.mkv",
+         (2, 11, "Extra Pickles")),
+        ("Season 06", "South Park (1997) - S06E05 - The New Terrance and Phillip Movie Trailer "
+         "[HMAX][WEBDL-1080p][AC3 5.1][h264]-CtrlHD.mkv",
+         (6, 5, "The New Terrance and Phillip Movie Trailer")),
+        ("Season 01", "Lilo and Stitch The Series (2003) - S01E34 - Sample [WEBDL-1080p][AAC 2.0][x265].mkv",
+         (1, 34, "Sample")),
+        # but outside the title the words still mark a sample
+        ("Season 3", "sample-animaniacs.s03e52e47e51e48.dvdrip.xvid-deimos.avi", None),
+        ("Season 1", "Show - S01E02 - Pilot [WEBDL-1080p]-sample.mkv", None),
+        ("Season 1", "Samurai.Champloo.S01E01.720p.BluRay.x264-PFa.sample.mkv", None),
     ],
 )  # fmt: skip
 def test_parse_episode(folder: str, name: str, expected: tuple[int, int, str] | None) -> None:
